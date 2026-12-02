@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import {
   checkRateLimit,
   clientIdentifier,
   rateLimitHeaders,
   resetRateLimits,
+  trackedRateLimitKeyCount,
 } from '@/lib/rate-limit';
 
 describe('checkRateLimit', () => {
@@ -49,12 +50,56 @@ describe('checkRateLimit', () => {
   });
 });
 
+describe('checkRateLimit capacity', () => {
+  beforeEach(() => {
+    resetRateLimits();
+  });
+
+  it('never tracks more keys than the bound, even when every bucket is active', () => {
+    const now = 1_000_000;
+    for (let i = 0; i < 10_000; i++) {
+      checkRateLimit(`flood:${i}`, 5, 60_000, now);
+    }
+    expect(trackedRateLimitKeyCount()).toBe(10_000);
+
+    expect(checkRateLimit('flood:new', 5, 60_000, now + 1).allowed).toBe(true);
+    expect(trackedRateLimitKeyCount()).toBe(10_000);
+  });
+});
+
 describe('clientIdentifier', () => {
-  it('uses the first forwarded address', () => {
+  const originalHops = process.env.TRUSTED_PROXY_HOPS;
+
+  afterEach(() => {
+    if (originalHops === undefined) {
+      delete process.env.TRUSTED_PROXY_HOPS;
+    } else {
+      process.env.TRUSTED_PROXY_HOPS = originalHops;
+    }
+  });
+
+  it('uses the entry appended by the trusted proxy, not a client-supplied leftmost value', () => {
+    delete process.env.TRUSTED_PROXY_HOPS;
+    const req = new NextRequest('http://localhost/api/test', {
+      headers: { 'x-forwarded-for': '198.18.0.1, 10.0.0.1' },
+    });
+    expect(clientIdentifier(req)).toBe('10.0.0.1');
+  });
+
+  it('honours a configured number of trusted hops', () => {
+    process.env.TRUSTED_PROXY_HOPS = '2';
     const req = new NextRequest('http://localhost/api/test', {
       headers: { 'x-forwarded-for': '203.0.113.7, 10.0.0.1' },
     });
     expect(clientIdentifier(req)).toBe('203.0.113.7');
+  });
+
+  it('ignores forwarding headers when no proxy is trusted', () => {
+    process.env.TRUSTED_PROXY_HOPS = '0';
+    const req = new NextRequest('http://localhost/api/test', {
+      headers: { 'x-forwarded-for': '203.0.113.7', 'x-real-ip': '198.51.100.9' },
+    });
+    expect(clientIdentifier(req)).toBe('anonymous');
   });
 
   it('falls back to x-real-ip and then anonymous', () => {
