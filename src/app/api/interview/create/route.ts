@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateInterviewPrompt } from '@/lib/interview/gemini';
+import {
+  GUEST_SESSION_TOKEN_HEADER,
+  issueGuestSessionToken,
+  verifyGuestSessionToken,
+} from '@/lib/interview/guest-session';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import {
@@ -170,9 +175,29 @@ export async function POST(req: NextRequest) {
         .maybeSingle() as any);
 
       if (sessionFetchError) {
-        console.warn('[InterviewCreateRoute] Error fetching session:', sessionFetchError);
+        console.error('[InterviewCreateRoute] Error fetching session:', sessionFetchError);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          {
+            success: false,
+            config_id: '',
+            system_prompt: '',
+            error: 'Could not verify interview session.',
+          },
+          { status: 500 }
+        );
       } else if (sessionData) {
         if ((sessionData.user_id ?? null) !== (userId ?? null)) {
+          return NextResponse.json<CreateInterviewConfigResponse>(
+            {
+              success: false,
+              config_id: '',
+              system_prompt: '',
+              error: 'You do not have access to this interview session.',
+            },
+            { status: 403 }
+          );
+        }
+        if (!sessionData.user_id && !verifyGuestSessionToken(session_id, req.headers.get(GUEST_SESSION_TOKEN_HEADER))) {
           return NextResponse.json<CreateInterviewConfigResponse>(
             {
               success: false,
@@ -268,12 +293,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Guest sessions get a credential so later start/evaluate writes can be verified.
+    const guestSessionToken =
+      !userId && targetSessionId ? issueGuestSessionToken(targetSessionId) : undefined;
+
     return NextResponse.json<CreateInterviewConfigResponse>(
       {
         success: true,
         config_id: configId,
         session_id: targetSessionId || undefined,
         system_prompt: systemPrompt,
+        guest_session_token: guestSessionToken,
       },
       { status: 201 }
     );

@@ -15,6 +15,8 @@ export interface CreateInterviewConfigResponse {
   success: boolean;
   config_id: string;
   session_id?: string;
+  /** Credential for guest sessions; must be sent back as `x-guest-session-token`. */
+  guest_session_token?: string;
   system_prompt: string;
   assistant_id?: string | null;
   error?: string;

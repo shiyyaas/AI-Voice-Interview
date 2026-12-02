@@ -3,6 +3,10 @@ import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { initiateVapiCall } from '@/lib/interview/vapi-server';
 import {
+  GUEST_SESSION_TOKEN_HEADER,
+  verifyGuestSessionToken,
+} from '@/lib/interview/guest-session';
+import {
   checkRateLimit,
   clientIdentifier,
   rateLimitHeaders,
@@ -97,6 +101,19 @@ export async function POST(req: NextRequest) {
     }
 
     if ((session.user_id ?? null) !== (auth.userId ?? null)) {
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        {
+          success: false,
+          session_id,
+          vapi_call_id: '',
+          error: 'You do not have access to this interview session.',
+        },
+        { status: 403 }
+      );
+    }
+
+    // Guest sessions (no owner) require the guest credential issued at creation.
+    if (!session.user_id && !verifyGuestSessionToken(session_id, req.headers.get(GUEST_SESSION_TOKEN_HEADER))) {
       return NextResponse.json<InitiateVapiSessionResponse>(
         {
           success: false,

@@ -3,6 +3,10 @@ import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { evaluateInterviewTranscript } from '@/lib/evaluation/evaluator';
 import {
+  GUEST_SESSION_TOKEN_HEADER,
+  verifyGuestSessionToken,
+} from '@/lib/interview/guest-session';
+import {
   checkRateLimit,
   clientIdentifier,
   rateLimitHeaders,
@@ -68,6 +72,17 @@ export async function POST(req: NextRequest) {
       const requester = auth.userId ?? null;
 
       if (sessionRow && sessionOwner !== requester) {
+        return NextResponse.json(
+          { success: false, error: 'You do not have access to this interview session.' },
+          { status: 403 }
+        );
+      }
+
+      if (
+        sessionRow &&
+        !sessionOwner &&
+        !verifyGuestSessionToken(String(sessionId), req.headers.get(GUEST_SESSION_TOKEN_HEADER))
+      ) {
         return NextResponse.json(
           { success: false, error: 'You do not have access to this interview session.' },
           { status: 403 }
