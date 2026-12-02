@@ -8,7 +8,7 @@ describe('POST /api/webhooks/vapi Edge Webhook', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
-    delete process.env.VAPI_WEBHOOK_SECRET;
+    process.env.VAPI_WEBHOOK_SECRET = 'test-secret';
   });
 
   afterEach(() => {
@@ -41,10 +41,29 @@ describe('POST /api/webhooks/vapi Edge Webhook', () => {
     expect(data.error).toContain('Unauthorized');
   });
 
+  it('rejects requests when no webhook secret is configured', async () => {
+    delete process.env.VAPI_WEBHOOK_SECRET;
+    delete process.env.VAPI_SECRET_KEY;
+    delete process.env.WEBHOOK_SECRET;
+
+    const req = new NextRequest('http://localhost/api/webhooks/vapi', {
+      method: 'POST',
+      headers: {
+        'x-vapi-secret': 'anything',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ message: { type: 'status-update' } }),
+    });
+
+    const res = await webhookRouteHandler(req);
+    expect(res.status).toBe(503);
+  });
+
   it('acknowledges non-end-of-call-report event without mutating database', async () => {
     const req = new NextRequest('http://localhost/api/webhooks/vapi', {
       method: 'POST',
       headers: {
+        'x-vapi-secret': 'test-secret',
         'content-type': 'application/json',
       },
       body: JSON.stringify({
@@ -66,6 +85,7 @@ describe('POST /api/webhooks/vapi Edge Webhook', () => {
     const req = new NextRequest('http://localhost/api/webhooks/vapi', {
       method: 'POST',
       headers: {
+        'x-vapi-secret': 'test-secret',
         'content-type': 'application/json',
       },
       body: JSON.stringify({
@@ -156,6 +176,7 @@ describe('POST /api/webhooks/vapi Edge Webhook', () => {
     const req = new NextRequest('http://localhost/api/webhooks/vapi', {
       method: 'POST',
       headers: {
+        'x-vapi-secret': 'test-secret',
         'content-type': 'application/json',
       },
       body: JSON.stringify(payload),

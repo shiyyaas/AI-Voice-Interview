@@ -26,13 +26,17 @@ export interface VoiceEngineContextValue {
   volume: number;
   networkQuality: NetworkQuality;
   isMuted: boolean;
+  callId: string | null;
   startSession: (config?: {
     assistantId?: string;
     assistantOverrides?: Record<string, unknown>;
+    sessionId?: string;
+    authToken?: string;
   }) => Promise<boolean>;
   endSession: () => Promise<void>;
   interruptSession: () => void;
   resumeSession: () => void;
+  toggleMute: () => void;
   verifyMicrophone: () => Promise<MicrophoneStatus>;
   resetSession: () => void;
   error: Error | null;
@@ -62,49 +66,88 @@ export function VoiceEngineProvider({
   const [volume, setVolume] = useState<number>(0);
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('excellent');
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [callId, setCallId] = useState<string | null>(null);
   const [error, setError] = useState<Error | null>(null);
 
   const serviceRef = useRef<VapiVoiceService | null>(null);
+  const initialConfigRef = useRef<VoiceEngineConfig>(initialConfig);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+
+  const linkCallToSession = useCallback((vapiCallId: string) => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) return;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authTokenRef.current) {
+      headers.Authorization = `Bearer ${authTokenRef.current}`;
+    }
+
+    void fetch('/api/interview/start', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ session_id: sessionId, vapi_call_id: vapiCallId }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          console.warn('[VoiceEngine] Could not link call to session:', await res.text());
+        }
+      })
+      .catch((err) => {
+        console.warn('[VoiceEngine] Could not link call to session:', err);
+      });
+  }, []);
+
+  // Config is only read when the service is constructed; keep it in a ref so the
+  // service is not torn down on every provider render.
+  const createService = useCallback(
+    () =>
+      new VapiVoiceService(initialConfigRef.current, {
+        onStateChange: (newState) => {
+          setConnectionState(newState);
+        },
+        onMessage: (message) => {
+          setMessages((prev) => {
+            if (message.isPartial) {
+              // Replace previous partial message from same role if exists
+              const last = prev[prev.length - 1];
+              if (last && last.role === message.role && last.isPartial) {
+                return [...prev.slice(0, -1), message];
+              }
+            }
+            return [...prev, message];
+          });
+        },
+        onVolumeChange: (vol) => {
+          setVolume(vol);
+        },
+        onError: (err) => {
+          setError(err);
+        },
+        onNetworkQualityChange: (quality) => {
+          setNetworkQuality(quality);
+        },
+        onCallEnd: () => {
+          setVolume(0);
+        },
+        onCallId: (id) => {
+          setCallId(id);
+          linkCallToSession(id);
+        },
+      }),
+    [linkCallToSession]
+  );
 
   // Initialize and tear down voice service instance
   useEffect(() => {
-    const service = new VapiVoiceService(initialConfig, {
-      onStateChange: (newState) => {
-        setConnectionState(newState);
-      },
-      onMessage: (message) => {
-        setMessages((prev) => {
-          if (message.isPartial) {
-            // Replace previous partial message from same role if exists
-            const last = prev[prev.length - 1];
-            if (last && last.role === message.role && last.isPartial) {
-              return [...prev.slice(0, -1), message];
-            }
-          }
-          return [...prev, message];
-        });
-      },
-      onVolumeChange: (vol) => {
-        setVolume(vol);
-      },
-      onError: (err) => {
-        setError(err);
-      },
-      onNetworkQualityChange: (quality) => {
-        setNetworkQuality(quality);
-      },
-      onCallEnd: () => {
-        setVolume(0);
-      },
-    });
-
+    const service = createService();
     serviceRef.current = service;
 
     return () => {
       service.destroy();
       serviceRef.current = null;
     };
-  }, [initialConfig]);
+  }, [createService]);
 
   const verifyMicrophone = useCallback(async (): Promise<MicrophoneStatus> => {
     const res = await requestMicrophoneAccess();
@@ -120,11 +163,20 @@ export function VoiceEngineProvider({
     async (config?: {
       assistantId?: string;
       assistantOverrides?: Record<string, unknown>;
+      sessionId?: string;
+      authToken?: string;
     }): Promise<boolean> => {
       setError(null);
+      setCallId(null);
       if (!serviceRef.current) return false;
 
-      const result = await serviceRef.current.start(config);
+      activeSessionIdRef.current = config?.sessionId ?? null;
+      authTokenRef.current = config?.authToken ?? null;
+
+      const result = await serviceRef.current.start({
+        assistantId: config?.assistantId,
+        assistantOverrides: config?.assistantOverrides,
+      });
       setMicrophoneStatus(result.microphoneStatus);
 
       if (!result.success) {
@@ -156,13 +208,23 @@ export function VoiceEngineProvider({
     }
   }, []);
 
+  const toggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      serviceRef.current?.setMuted(next);
+      return next;
+    });
+  }, []);
+
   const resetSession = useCallback(() => {
-    if (serviceRef.current) {
-      serviceRef.current.destroy();
-    }
+    serviceRef.current?.reset();
+    activeSessionIdRef.current = null;
+    authTokenRef.current = null;
     setConnectionState('idle');
     setMessages([]);
     setVolume(0);
+    setCallId(null);
+    setIsMuted(false);
     setError(null);
   }, []);
 
@@ -174,10 +236,12 @@ export function VoiceEngineProvider({
       volume,
       networkQuality,
       isMuted,
+      callId,
       startSession,
       endSession,
       interruptSession,
       resumeSession,
+      toggleMute,
       verifyMicrophone,
       resetSession,
       error,
@@ -189,10 +253,12 @@ export function VoiceEngineProvider({
       volume,
       networkQuality,
       isMuted,
+      callId,
       startSession,
       endSession,
       interruptSession,
       resumeSession,
+      toggleMute,
       verifyMicrophone,
       resetSession,
       error,

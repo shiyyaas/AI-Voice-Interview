@@ -122,4 +122,53 @@ describe('POST /api/interview/start API Route', () => {
       })
     );
   });
+
+  it('links a browser-started call without initiating a new Vapi call', async () => {
+    const sessionId = 'session-link-1';
+    const callId = 'vapi-call-browser-1';
+
+    const updateEq = vi.fn().mockResolvedValue({ error: null });
+    const updateMock = vi.fn(() => ({ eq: updateEq }));
+
+    const mockSupabase = {
+      from: vi.fn(() => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            maybeSingle: vi.fn().mockResolvedValue({
+              data: {
+                id: sessionId,
+                config_id: null,
+                session_status: 'idle',
+                vapi_call_id: null,
+                started_at: null,
+              },
+              error: null,
+            }),
+          })),
+        })),
+        update: updateMock,
+      })),
+    };
+
+    vi.spyOn(supabaseServer, 'getSupabaseServerClient').mockReturnValue(mockSupabase as any);
+    const initiateSpy = vi.spyOn(vapiServer, 'initiateVapiCall');
+
+    const req = new NextRequest('http://localhost/api/interview/start', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, vapi_call_id: callId }),
+    });
+
+    const res = await startRouteHandler(req);
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.success).toBe(true);
+    expect(data.vapi_call_id).toBe(callId);
+    expect(initiateSpy).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        vapi_call_id: callId,
+        session_status: 'active',
+      })
+    );
+  });
 });

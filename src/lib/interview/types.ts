@@ -9,7 +9,6 @@ export interface CreateInterviewConfigRequest {
   session_id?: string;
   interview_type?: InterviewType;
   duration_minutes?: number;
-  user_id?: string | null;
 }
 
 export interface CreateInterviewConfigResponse {
@@ -27,6 +26,11 @@ export interface InitiateVapiSessionRequest {
   system_prompt?: string;
   assistant_id?: string;
   customer_phone_number?: string;
+  /**
+   * Present when the browser already started the WebRTC call and is only
+   * attaching the Vapi call id to the interview session.
+   */
+  vapi_call_id?: string;
 }
 
 export interface InitiateVapiSessionResponse {
