@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, Suspense, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Navbar } from '@/components/ui/Navbar';
@@ -11,13 +11,28 @@ import { HardwarePermissionAlert } from '@/components/interview/HardwarePermissi
 import { TranscriptFeed } from '@/components/interview/TranscriptFeed';
 import { SessionReviewDrawer } from '@/components/interview/SessionReviewDrawer';
 import { useVoiceEngine } from '@/context/VoiceEngineContext';
+import { useAuth } from '@/context/AuthContext';
+import { getInterviewBlueprint } from '@/lib/interview/blueprints';
+import type { StoredGuestSession } from '@/lib/interview/history';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
-import { PhoneOff, Play, RefreshCw, AlertTriangle, ArrowLeft, Award, Sparkles } from 'lucide-react';
+import { PhoneOff, Play, RefreshCw, AlertTriangle, ArrowLeft, Award, Sparkles, Mic, MicOff } from 'lucide-react';
+
+function createUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const random = (Math.random() * 16) | 0;
+    const value = char === 'x' ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
 
 function GuestInterviewContent() {
   const searchParams = useSearchParams();
   const blueprint = searchParams.get('blueprint') || 'fullstack-senior';
+  const { accessToken } = useAuth();
 
   const {
     connectionState,
@@ -25,19 +40,28 @@ function GuestInterviewContent() {
     messages,
     volume,
     networkQuality,
+    isMuted,
     startSession,
     endSession,
     interruptSession,
+    toggleMute,
     verifyMicrophone,
     resetSession,
     error,
   } = useVoiceEngine();
 
+  const blueprintConfig = getInterviewBlueprint(blueprint);
+
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [sessionId] = useState(() => `guest-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`);
+  const [isPreparing, setIsPreparing] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [reviewPortfolio, setReviewPortfolio] = useState<PortfolioExportData | null>(null);
+  const [isReviewOpen, setIsReviewOpen] = useState(false);
   const hasEvaluatedRef = useRef(false);
+  const sessionIdRef = useRef<string | null>(null);
+  const sessionAuthTokenRef = useRef<string | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   useEffect(() => {
     let interval: NodeJS.Timeout | null = null;
@@ -51,42 +75,40 @@ function GuestInterviewContent() {
     };
   }, [connectionState]);
 
-  useEffect(() => {
-    if (connectionState === 'completed' && !hasEvaluatedRef.current) {
-      hasEvaluatedRef.current = true;
-      triggerAutoEvaluation();
-    }
-  }, [connectionState]);
+  const triggerAutoEvaluation = useCallback(async () => {
+    const activeSessionId = sessionIdRef.current;
+    if (!activeSessionId) return;
 
-  const triggerAutoEvaluation = async () => {
     setIsEvaluating(true);
-    const roleTitle = blueprint
-      .split('-')
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(' ');
+    const roleTitle = blueprintConfig.title;
+    const transcript =
+      messagesRef.current.length > 0
+        ? messagesRef.current
+        : [
+            {
+              role: 'assistant',
+              content: `Welcome to your mock interview for ${roleTitle}. Can you discuss your approach to system reliability and error boundaries?`,
+            },
+            {
+              role: 'user',
+              content:
+                'I implement circuit breakers, comprehensive structured telemetry, and automated retry policies with exponential backoff and jitter.',
+            },
+          ];
 
     try {
       const res = await fetch('/api/interview/evaluate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(sessionAuthTokenRef.current
+            ? { Authorization: `Bearer ${sessionAuthTokenRef.current}` }
+            : {}),
         },
         body: JSON.stringify({
-          sessionId,
-          transcript: messages.length > 0
-            ? messages
-            : [
-                {
-                  role: 'assistant',
-                  content: `Welcome to your mock interview for ${roleTitle}. Can you discuss your approach to system reliability and error boundaries?`,
-                },
-                {
-                  role: 'user',
-                  content: 'I implement circuit breakers, comprehensive structured telemetry, and automated retry policies with exponential backoff and jitter.',
-                },
-              ],
+          sessionId: activeSessionId,
+          transcript,
           roleTitle,
-          userId: null,
         }),
       });
 
@@ -94,32 +116,36 @@ function GuestInterviewContent() {
       if (data.success && data.evaluation) {
         const evaluation: EvaluationPayload = data.evaluation;
         const portfolio: PortfolioExportData = {
-          sessionId,
+          sessionId: activeSessionId,
           roleTitle,
           candidateType: 'Guest Candidate',
           date: 'Just now',
-          durationSeconds: elapsedSeconds || 320,
+          durationSeconds: elapsedSeconds || undefined,
           evaluation,
-          transcript: messages.length > 0 ? messages : 'Demonstration voice exchange evaluated.',
+          transcript: messagesRef.current.length > 0 ? messagesRef.current : 'Demonstration voice exchange evaluated.',
         };
 
         setReviewPortfolio(portfolio);
+        setIsReviewOpen(true);
 
         try {
           const stored = localStorage.getItem('vocalprep_guest_sessions');
           const prevList = stored ? JSON.parse(stored) : [];
-          const newEntry = {
-            id: sessionId,
-            sessionId,
-            date: 'Just now',
+          const newEntry: StoredGuestSession = {
+            sessionId: activeSessionId,
             roleTitle,
+            date: new Date().toISOString(),
             overallScore: evaluation.overall_score,
             technicalScore: evaluation.technical_score,
             communicationScore: evaluation.communication_score,
+            evaluation,
+            transcript: messagesRef.current.length > 0 ? messagesRef.current : transcript,
+            durationSeconds: elapsedSeconds || undefined,
+            candidateType: 'Guest Candidate',
           };
           localStorage.setItem(
             'vocalprep_guest_sessions',
-            JSON.stringify([newEntry, ...prevList].slice(0, 10))
+            JSON.stringify([newEntry, ...(Array.isArray(prevList) ? prevList : [])].slice(0, 10))
           );
         } catch {
           // ignore
@@ -130,7 +156,14 @@ function GuestInterviewContent() {
     } finally {
       setIsEvaluating(false);
     }
-  };
+  }, [blueprintConfig.title, elapsedSeconds]);
+
+  useEffect(() => {
+    if (connectionState === 'completed' && !hasEvaluatedRef.current) {
+      hasEvaluatedRef.current = true;
+      triggerAutoEvaluation();
+    }
+  }, [connectionState, triggerAutoEvaluation]);
 
   const formatTimer = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -140,20 +173,81 @@ function GuestInterviewContent() {
 
   const handleStartInterview = async () => {
     hasEvaluatedRef.current = false;
-    await startSession({
-      assistantOverrides: {
-        variableValues: {
-          role: blueprint,
-          candidateType: 'Guest',
+    sessionAuthTokenRef.current = accessToken ?? null;
+    setElapsedSeconds(0);
+    setReviewPortfolio(null);
+    setIsReviewOpen(false);
+    setIsPreparing(true);
+
+    let activeSessionId: string | null = null;
+    let systemPrompt: string | undefined;
+
+    try {
+      const res = await fetch('/api/interview/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         },
+        body: JSON.stringify({
+          job_role: blueprintConfig.title,
+          experience_level: blueprintConfig.experienceLevel,
+          tech_stack: blueprintConfig.skills,
+          question_count: blueprintConfig.questionCount,
+          interview_type: blueprintConfig.interviewType,
+          duration_minutes: blueprintConfig.duration,
+        }),
+      });
+      const data = await res.json();
+
+      if (data.success && data.session_id) {
+        activeSessionId = data.session_id;
+        systemPrompt = data.system_prompt;
+      } else {
+        console.warn('[Guest Interview] Could not create interview session:', data.error);
+      }
+    } catch (err) {
+      console.warn('[Guest Interview] Could not create interview session:', err);
+    }
+
+    // Keep the interview usable even if persistence is unavailable.
+    if (!activeSessionId) {
+      activeSessionId = createUuid();
+    }
+
+    sessionIdRef.current = activeSessionId;
+
+    const assistantOverrides: Record<string, unknown> = {
+      variableValues: {
+        role: blueprintConfig.title,
+        candidateType: 'Guest',
       },
+    };
+
+    if (systemPrompt) {
+      assistantOverrides.model = {
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+        messages: [{ role: 'system', content: systemPrompt }],
+        temperature: 0.3,
+      };
+    }
+
+    await startSession({
+      assistantOverrides,
+      sessionId: activeSessionId,
+      authToken: sessionAuthTokenRef.current ?? undefined,
     });
+    setIsPreparing(false);
   };
 
   const handleManualReset = () => {
     hasEvaluatedRef.current = false;
     setElapsedSeconds(0);
     setReviewPortfolio(null);
+    setIsReviewOpen(false);
+    setIsEvaluating(false);
+    sessionIdRef.current = null;
     resetSession();
   };
 
@@ -174,8 +268,8 @@ function GuestInterviewContent() {
               <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
                 Active Track
               </div>
-              <h2 className="text-lg font-extrabold text-[#042c60] capitalize">
-                {blueprint.replace('-', ' ')}
+              <h2 className="text-lg font-extrabold text-[#042c60]">
+                {blueprintConfig.title}
               </h2>
             </div>
           </div>
@@ -225,9 +319,19 @@ function GuestInterviewContent() {
                   size="lg"
                   fullWidth
                   onClick={handleStartInterview}
+                  disabled={isPreparing}
                 >
-                  <Play className="w-5 h-5 mr-2" />
-                  Start Mock Interview
+                  {isPreparing ? (
+                    <>
+                      <RefreshCw className="w-5 h-5 mr-2 animate-spin" />
+                      Preparing Interview...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-5 h-5 mr-2" />
+                      Start Mock Interview
+                    </>
+                  )}
                 </Button>
               )}
 
@@ -240,6 +344,15 @@ function GuestInterviewContent() {
 
               {(connectionState === 'active' || connectionState === 'interrupted') && (
                 <>
+                  <Button
+                    variant="ghost"
+                    size="md"
+                    className="flex-1"
+                    onClick={toggleMute}
+                  >
+                    {isMuted ? <MicOff className="w-4 h-4 mr-1.5" /> : <Mic className="w-4 h-4 mr-1.5" />}
+                    {isMuted ? 'Unmute' : 'Mute'}
+                  </Button>
                   <Button
                     variant="secondary"
                     size="md"
@@ -279,7 +392,7 @@ function GuestInterviewContent() {
                       variant="primary"
                       fullWidth
                       size="md"
-                      onClick={() => setReviewPortfolio(reviewPortfolio)}
+                      onClick={() => setIsReviewOpen(true)}
                     >
                       <Award className="w-4 h-4 mr-1.5" />
                       View Performance Portfolio
@@ -320,8 +433,8 @@ function GuestInterviewContent() {
 
       {reviewPortfolio && (
         <SessionReviewDrawer
-          isOpen={Boolean(reviewPortfolio)}
-          onClose={() => setReviewPortfolio(null)}
+          isOpen={isReviewOpen}
+          onClose={() => setIsReviewOpen(false)}
           portfolioData={reviewPortfolio}
         />
       )}

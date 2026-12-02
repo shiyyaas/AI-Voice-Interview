@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateInterviewPrompt } from '@/lib/interview/gemini';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
+import { resolveRequestAuth } from '@/lib/supabase/auth';
+import {
+  checkRateLimit,
+  clientIdentifier,
+  rateLimitHeaders,
+} from '@/lib/rate-limit';
 import type {
   CreateInterviewConfigRequest,
   CreateInterviewConfigResponse,
@@ -26,6 +32,19 @@ const VALID_INTERVIEW_TYPES: InterviewType[] = [
 
 export async function POST(req: NextRequest) {
   try {
+    const rate = checkRateLimit(`create:${clientIdentifier(req)}`, 10, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json<CreateInterviewConfigResponse>(
+        {
+          success: false,
+          config_id: '',
+          system_prompt: '',
+          error: 'Too many interview creation requests. Please retry shortly.',
+        },
+        { status: 429, headers: rateLimitHeaders(rate) }
+      );
+    }
+
     const body = (await req.json()) as CreateInterviewConfigRequest;
 
     const {
@@ -36,8 +55,21 @@ export async function POST(req: NextRequest) {
       session_id,
       interview_type = 'technical',
       duration_minutes = 15,
-      user_id = null,
     } = body;
+
+    const auth = await resolveRequestAuth(req);
+    if (auth.invalidToken) {
+      return NextResponse.json<CreateInterviewConfigResponse>(
+        {
+          success: false,
+          config_id: '',
+          system_prompt: '',
+          error: 'Invalid or expired authentication token.',
+        },
+        { status: 401 }
+      );
+    }
+    const userId = auth.userId;
 
     // Structural validation checks
     if (!job_role || typeof job_role !== 'string' || !job_role.trim()) {
@@ -133,13 +165,24 @@ export async function POST(req: NextRequest) {
     if (session_id) {
       const { data: sessionData, error: sessionFetchError } = await (supabase
         .from('interview_sessions')
-        .select('id, config_id')
+        .select('id, config_id, user_id')
         .eq('id', session_id)
         .maybeSingle() as any);
 
       if (sessionFetchError) {
         console.warn('[InterviewCreateRoute] Error fetching session:', sessionFetchError);
-      } else if (sessionData && 'config_id' in sessionData) {
+      } else if (sessionData) {
+        if ((sessionData.user_id ?? null) !== (userId ?? null)) {
+          return NextResponse.json<CreateInterviewConfigResponse>(
+            {
+              success: false,
+              config_id: '',
+              system_prompt: '',
+              error: 'You do not have access to this interview session.',
+            },
+            { status: 403 }
+          );
+        }
         existingConfigId = (sessionData as { config_id: string | null }).config_id;
       }
     }
@@ -173,7 +216,7 @@ export async function POST(req: NextRequest) {
       const { data: newConfig, error: insertError } = await supabase
         .from('interview_configs')
         .insert({
-          user_id: user_id || null,
+          user_id: userId,
           role_title: job_role.trim(),
           industry: 'Software Engineering',
           experience_level: normalizedExpLevel,
@@ -211,7 +254,7 @@ export async function POST(req: NextRequest) {
       const { data: newSession, error: newSessionError } = await supabase
         .from('interview_sessions')
         .insert({
-          user_id: user_id || null,
+          user_id: userId,
           config_id: configId,
           session_status: 'idle',
         })

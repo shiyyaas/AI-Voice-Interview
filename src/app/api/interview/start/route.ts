@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
+import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { initiateVapiCall } from '@/lib/interview/vapi-server';
+import {
+  checkRateLimit,
+  clientIdentifier,
+  rateLimitHeaders,
+} from '@/lib/rate-limit';
 import type {
   InitiateVapiSessionRequest,
   InitiateVapiSessionResponse,
@@ -8,8 +14,28 @@ import type {
 
 export async function POST(req: NextRequest) {
   try {
+    const rate = checkRateLimit(`start:${clientIdentifier(req)}`, 30, 60_000);
+    if (!rate.allowed) {
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        {
+          success: false,
+          session_id: '',
+          vapi_call_id: '',
+          error: 'Too many call start requests. Please retry shortly.',
+        },
+        { status: 429, headers: rateLimitHeaders(rate) }
+      );
+    }
+
     const body = (await req.json()) as InitiateVapiSessionRequest;
-    const { session_id, config_id, system_prompt, assistant_id, customer_phone_number } = body;
+    const {
+      session_id,
+      config_id,
+      system_prompt,
+      assistant_id,
+      customer_phone_number,
+      vapi_call_id,
+    } = body;
 
     if (!session_id || typeof session_id !== 'string') {
       return NextResponse.json<InitiateVapiSessionResponse>(
@@ -25,10 +51,23 @@ export async function POST(req: NextRequest) {
 
     const supabase = getSupabaseServerClient();
 
+    const auth = await resolveRequestAuth(req);
+    if (auth.invalidToken) {
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        {
+          success: false,
+          session_id,
+          vapi_call_id: '',
+          error: 'Invalid or expired authentication token.',
+        },
+        { status: 401 }
+      );
+    }
+
     // 1. Fetch target session record
     const { data: session, error: sessionError } = await supabase
       .from('interview_sessions')
-      .select('id, config_id, session_status, vapi_call_id')
+      .select('id, config_id, session_status, vapi_call_id, started_at, user_id')
       .eq('id', session_id)
       .maybeSingle();
 
@@ -57,7 +96,67 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Resolve system prompt from request or from linked config
+    if ((session.user_id ?? null) !== (auth.userId ?? null)) {
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        {
+          success: false,
+          session_id,
+          vapi_call_id: '',
+          error: 'You do not have access to this interview session.',
+        },
+        { status: 403 }
+      );
+    }
+
+    // 2a. Browser-started call: attach the Vapi call id to the existing session.
+    if (vapi_call_id) {
+      if (typeof vapi_call_id !== 'string' || !vapi_call_id.trim()) {
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: '',
+            error: 'Field "vapi_call_id" must be a non-empty string when provided.',
+          },
+          { status: 400 }
+        );
+      }
+
+      const { error: linkError } = await supabase
+        .from('interview_sessions')
+        .update({
+          vapi_call_id: vapi_call_id.trim(),
+          session_status: 'active',
+          started_at: session.started_at || new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', session_id);
+
+      if (linkError) {
+        console.error('[InterviewStartRoute] Failed to link Vapi call to session:', linkError);
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: vapi_call_id.trim(),
+            error: `Session link failed: ${linkError.message}`,
+          },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        {
+          success: true,
+          session_id,
+          vapi_call_id: vapi_call_id.trim(),
+          assistant_id: assistant_id || null,
+        },
+        { status: 200 }
+      );
+    }
+
+    // 2b. Resolve system prompt from request or from linked config
     let resolvedSystemPrompt = system_prompt;
     let resolvedAssistantId = assistant_id;
     const effectiveConfigId = config_id || session.config_id;

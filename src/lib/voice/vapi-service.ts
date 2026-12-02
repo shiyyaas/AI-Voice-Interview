@@ -16,6 +16,7 @@ export interface VapiServiceCallbacks {
   onNetworkQualityChange?: (quality: NetworkQuality) => void;
   onCallStart?: () => void;
   onCallEnd?: () => void;
+  onCallId?: (callId: string) => void;
 }
 
 export class VapiVoiceService {
@@ -26,6 +27,7 @@ export class VapiVoiceService {
   private config: VoiceEngineConfig;
   private isDestroyed = false;
   private pingIntervalId: ReturnType<typeof setInterval> | null = null;
+  private networkListener: (() => void) | null = null;
   private currentVolume = 0;
   private activeAssistantId: string | null = null;
 
@@ -86,6 +88,7 @@ export class VapiVoiceService {
       // User finished speaking, resume active voice conversation state
       if (this.state === 'interrupted') {
         this.setState('active');
+        this.setAssistantMuted(false);
       }
     });
 
@@ -164,11 +167,12 @@ export class VapiVoiceService {
       // Clean pre-flight audio tracks so browser audio device isn't double-locked
       this.cleanupMediaStream();
 
+      let call: { id?: string } | null = null;
       if (assistantId) {
         if (assistantOverrides) {
-          await (vapiInstance.start as any)(assistantId, assistantOverrides);
+          call = await (vapiInstance.start as any)(assistantId, assistantOverrides);
         } else {
-          await vapiInstance.start(assistantId);
+          call = await vapiInstance.start(assistantId);
         }
       } else {
         // Fallback for testing / custom assistant config
@@ -190,7 +194,11 @@ export class VapiVoiceService {
           },
           ...assistantOverrides,
         };
-        await vapiInstance.start(inlineConfig);
+        call = await vapiInstance.start(inlineConfig);
+      }
+
+      if (call?.id) {
+        this.callbacks.onCallId?.(call.id);
       }
 
       return {
@@ -222,7 +230,7 @@ export class VapiVoiceService {
   public interrupt(): void {
     if (this.state === 'active') {
       this.setState('interrupted');
-      // Vapi will stop assistant speech when user talks, but can be explicitly flagged
+      this.setAssistantMuted(true);
     }
   }
 
@@ -232,7 +240,53 @@ export class VapiVoiceService {
   public resume(): void {
     if (this.state === 'interrupted') {
       this.setState('active');
+      this.setAssistantMuted(false);
     }
+  }
+
+  private setAssistantMuted(muted: boolean): void {
+    try {
+      this.vapi?.send({
+        type: 'control',
+        control: muted ? 'mute-assistant' : 'unmute-assistant',
+      });
+    } catch (err) {
+      console.warn('[VoiceEngine] Unable to change assistant mute state:', err);
+    }
+  }
+
+  /**
+   * Mutes or unmutes the candidate microphone.
+   */
+  public setMuted(muted: boolean): void {
+    try {
+      this.vapi?.setMuted(muted);
+    } catch (err) {
+      console.warn('[VoiceEngine] Unable to change microphone mute state:', err);
+    }
+  }
+
+  /**
+   * Returns the service to a clean idle state without destroying it, so the next
+   * interview can reuse the same instance and its listeners.
+   */
+  public reset(): void {
+    this.stopNetworkMonitoring();
+    this.cleanupMediaStream();
+
+    if (this.vapi) {
+      try {
+        this.vapi.stop();
+        this.vapi.removeAllListeners();
+      } catch (err) {
+        console.warn('[VoiceEngine] Error during Vapi reset:', err);
+      }
+      this.vapi = null;
+    }
+
+    this.state = 'idle';
+    this.isDestroyed = false;
+    this.currentVolume = 0;
   }
 
   /**
@@ -318,6 +372,7 @@ export class VapiVoiceService {
     checkNetwork();
     this.pingIntervalId = setInterval(checkNetwork, 5000);
 
+    this.networkListener = checkNetwork;
     window.addEventListener('online', checkNetwork);
     window.addEventListener('offline', checkNetwork);
   }
@@ -327,5 +382,11 @@ export class VapiVoiceService {
       clearInterval(this.pingIntervalId);
       this.pingIntervalId = null;
     }
+
+    if (typeof window !== 'undefined' && this.networkListener) {
+      window.removeEventListener('online', this.networkListener);
+      window.removeEventListener('offline', this.networkListener);
+    }
+    this.networkListener = null;
   }
 }

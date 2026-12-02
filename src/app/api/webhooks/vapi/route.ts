@@ -4,16 +4,15 @@ import type { VapiEndOfCallReportPayload, VapiTranscriptSegment } from '@/lib/in
 
 export const runtime = 'edge';
 
-function isValidWebhookSecret(req: NextRequest): boolean {
-  const expectedSecret =
+function getExpectedWebhookSecret(): string | undefined {
+  return (
     process.env.VAPI_WEBHOOK_SECRET ||
     process.env.VAPI_SECRET_KEY ||
-    process.env.WEBHOOK_SECRET;
+    process.env.WEBHOOK_SECRET
+  );
+}
 
-  if (!expectedSecret) {
-    return true;
-  }
-
+function isValidWebhookSecret(req: NextRequest, expectedSecret: string): boolean {
   const vapiSecretHeader =
     req.headers.get('x-vapi-secret') ||
     req.headers.get('x-vapi-signature') ||
@@ -24,7 +23,15 @@ function isValidWebhookSecret(req: NextRequest): boolean {
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isValidWebhookSecret(req)) {
+    const expectedSecret = getExpectedWebhookSecret();
+    if (!expectedSecret) {
+      return NextResponse.json(
+        { error: 'Service Unavailable: VAPI_WEBHOOK_SECRET is not configured.' },
+        { status: 503 }
+      );
+    }
+
+    if (!isValidWebhookSecret(req, expectedSecret)) {
       return NextResponse.json(
         { error: 'Unauthorized: Invalid or missing webhook credentials.' },
         { status: 401 }
