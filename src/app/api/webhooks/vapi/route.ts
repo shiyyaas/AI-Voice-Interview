@@ -5,11 +5,9 @@ import type { VapiEndOfCallReportPayload, VapiTranscriptSegment } from '@/lib/in
 export const runtime = 'edge';
 
 function getExpectedWebhookSecret(): string | undefined {
-  return (
-    process.env.VAPI_WEBHOOK_SECRET ||
-    process.env.VAPI_SECRET_KEY ||
-    process.env.WEBHOOK_SECRET
-  );
+  // Only the dedicated webhook secret is accepted. Falling back to generic
+  // secrets such as VAPI_SECRET_KEY would let an unrelated credential verify webhooks.
+  return process.env.VAPI_WEBHOOK_SECRET || undefined;
 }
 
 function isValidWebhookSecret(req: NextRequest, expectedSecret: string): boolean {
