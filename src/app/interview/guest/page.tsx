@@ -207,6 +207,7 @@ function GuestInterviewContent() {
 
       if (data.success && data.session_id) {
         activeSessionId = data.session_id;
+        guestSessionTokenRef.current = data.guest_session_token ?? null;
         systemPrompt = data.system_prompt;
       } else {
         console.warn('[Guest Interview] Could not create interview session:', data.error);
