@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 import { POST as startRouteHandler } from '@/app/api/interview/start/route';
 import * as supabaseServer from '@/lib/supabase/server';
 import * as vapiServer from '@/lib/interview/vapi-server';
+import { hashGuestToken } from '@/lib/interview/guest-session';
 
 describe('POST /api/interview/start API Route', () => {
   beforeEach(() => {
@@ -66,6 +67,8 @@ describe('POST /api/interview/start API Route', () => {
                   data: {
                     id: sessionId,
                     config_id: configId,
+                    user_id: null,
+                    metadata: { guestTokenHash: hashGuestToken('guest-token') },
                     session_status: 'idle',
                     vapi_call_id: null,
                   },
@@ -123,6 +126,72 @@ describe('POST /api/interview/start API Route', () => {
     );
   });
 
+  it('rejects a guest session when the guest token is missing or wrong', async () => {
+    const mockSupabase = {
+      from: vi.fn(() => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            maybeSingle: vi.fn().mockResolvedValue({
+              data: {
+                id: 'guest-session',
+                config_id: null,
+                user_id: null,
+                session_status: 'idle',
+                vapi_call_id: null,
+                metadata: { guestTokenHash: hashGuestToken('guest-token') },
+              },
+              error: null,
+            }),
+          })),
+        })),
+      })),
+    };
+    vi.spyOn(supabaseServer, 'getSupabaseServerClient').mockReturnValue(mockSupabase as any);
+
+    const req = new NextRequest('http://localhost/api/interview/start', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: 'guest-session', vapi_call_id: 'call-x', guest_token: 'wrong' }),
+    });
+
+    const res = await startRouteHandler(req);
+    expect(res.status).toBe(403);
+  });
+
+  it('refuses to relink a session that already has a different call id', async () => {
+    const mockSupabase = {
+      from: vi.fn(() => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            maybeSingle: vi.fn().mockResolvedValue({
+              data: {
+                id: 'linked-session',
+                config_id: null,
+                user_id: null,
+                session_status: 'active',
+                vapi_call_id: 'call-original',
+                metadata: { guestTokenHash: hashGuestToken('guest-token') },
+              },
+              error: null,
+            }),
+          })),
+        })),
+      })),
+    };
+    vi.spyOn(supabaseServer, 'getSupabaseServerClient').mockReturnValue(mockSupabase as any);
+
+    const req = new NextRequest('http://localhost/api/interview/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        session_id: 'linked-session',
+        vapi_call_id: 'call-other',
+        guest_token: 'guest-token',
+      }),
+    });
+
+    const res = await startRouteHandler(req);
+    expect(res.status).toBe(409);
+  });
+
   it('links a browser-started call without initiating a new Vapi call', async () => {
     const sessionId = 'session-link-1';
     const callId = 'vapi-call-browser-1';
@@ -138,6 +207,8 @@ describe('POST /api/interview/start API Route', () => {
               data: {
                 id: sessionId,
                 config_id: null,
+                user_id: null,
+                metadata: { guestTokenHash: hashGuestToken('guest-token') },
                 session_status: 'idle',
                 vapi_call_id: null,
                 started_at: null,
@@ -155,7 +226,7 @@ describe('POST /api/interview/start API Route', () => {
 
     const req = new NextRequest('http://localhost/api/interview/start', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, vapi_call_id: callId }),
+      body: JSON.stringify({ session_id: sessionId, vapi_call_id: callId, guest_token: 'guest-token' }),
     });
 
     const res = await startRouteHandler(req);

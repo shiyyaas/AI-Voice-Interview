@@ -1,31 +1,33 @@
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 
 /**
- * Guest interview sessions have no owning user (`user_id` is null). Without a
- * credential, any anonymous requester holding a session UUID could modify it.
- * The server issues an HMAC over the session id at creation time; guest writes
- * must present it back in the `x-guest-session-token` header.
+ * Guest interview sessions have no user_id, so ownership cannot be proven from
+ * the session row alone. On creation the server issues a random token, returns
+ * it once to the browser, and stores only its SHA-256 hash in session metadata.
+ * Later routes must present the token before reading or writing a guest session.
  */
-export const GUEST_SESSION_TOKEN_HEADER = 'x-guest-session-token';
+export const GUEST_TOKEN_HASH_KEY = 'guestTokenHash';
 
-function getGuestSecret(): string {
-  const secret = process.env.GUEST_SESSION_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!secret) {
-    throw new Error('GUEST_SESSION_SECRET is not configured.');
-  }
-  return secret;
+export function createGuestToken(): string {
+  return randomBytes(32).toString('base64url');
 }
 
-export function issueGuestSessionToken(sessionId: string): string {
-  return createHmac('sha256', getGuestSecret())
-    .update(`guest-session:${sessionId}`)
-    .digest('hex');
+export function hashGuestToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
 }
 
-export function verifyGuestSessionToken(sessionId: string, token: string | null): boolean {
-  if (!token || typeof token !== 'string') return false;
-  const expected = Buffer.from(issueGuestSessionToken(sessionId), 'utf8');
-  const provided = Buffer.from(token, 'utf8');
-  if (expected.length !== provided.length) return false;
-  return timingSafeEqual(expected, provided);
+export function guestMetadataWithToken(token: string): Record<string, string> {
+  return { [GUEST_TOKEN_HASH_KEY]: hashGuestToken(token) };
+}
+
+export function guestTokenMatches(metadata: unknown, presented: unknown): boolean {
+  if (typeof presented !== 'string' || !presented) return false;
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return false;
+
+  const stored = (metadata as Record<string, unknown>)[GUEST_TOKEN_HASH_KEY];
+  if (typeof stored !== 'string' || !stored) return false;
+
+  const storedBuf = Buffer.from(stored);
+  const presentedBuf = Buffer.from(hashGuestToken(presented));
+  return storedBuf.length === presentedBuf.length && timingSafeEqual(storedBuf, presentedBuf);
 }

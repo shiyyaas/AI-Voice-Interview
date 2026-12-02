@@ -3,14 +3,11 @@ import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { evaluateInterviewTranscript } from '@/lib/evaluation/evaluator';
 import {
-  GUEST_SESSION_TOKEN_HEADER,
-  verifyGuestSessionToken,
-} from '@/lib/interview/guest-session';
-import {
   checkRateLimit,
   clientIdentifier,
   rateLimitHeaders,
 } from '@/lib/rate-limit';
+import { guestTokenMatches } from '@/lib/interview/guest-session';
 import type { Json } from '@/lib/supabase/types';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -26,7 +23,7 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { sessionId, transcript, roleTitle } = body;
+    const { sessionId, transcript, roleTitle, guestToken } = body;
 
     let transcriptText = '';
     if (typeof transcript === 'string') {
@@ -52,15 +49,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const evaluation = await evaluateInterviewTranscript(transcriptText, roleTitle);
+    // Check ownership before spending a model call on a transcript we may not persist.
+    const persistSupabase =
+      sessionId && UUID_PATTERN.test(String(sessionId)) ? getSupabaseServerClient() : null;
+    let sessionRow: { user_id: string | null; metadata: unknown } | null = null;
 
-    let feedbackId: string | null = null;
-    if (sessionId && UUID_PATTERN.test(String(sessionId))) {
-      const supabase = getSupabaseServerClient();
-
-      const { data: sessionRow, error: sessionLookupError } = await supabase
+    if (persistSupabase) {
+      const { data, error: sessionLookupError } = await persistSupabase
         .from('interview_sessions')
-        .select('user_id')
+        .select('user_id, metadata')
         .eq('id', sessionId)
         .maybeSingle();
 
@@ -68,75 +65,81 @@ export async function POST(req: NextRequest) {
         console.warn('[Evaluate API] Notice looking up session:', sessionLookupError.message);
       }
 
-      const sessionOwner = sessionRow?.user_id ?? null;
-      const requester = auth.userId ?? null;
-
-      if (sessionRow && sessionOwner !== requester) {
-        return NextResponse.json(
-          { success: false, error: 'You do not have access to this interview session.' },
-          { status: 403 }
-        );
-      }
-
-      if (
-        sessionRow &&
-        !sessionOwner &&
-        !verifyGuestSessionToken(String(sessionId), req.headers.get(GUEST_SESSION_TOKEN_HEADER))
-      ) {
-        return NextResponse.json(
-          { success: false, error: 'You do not have access to this interview session.' },
-          { status: 403 }
-        );
-      }
+      sessionRow = data;
 
       if (sessionRow) {
-        const { error: sessionUpdateError } = await supabase
-          .from('interview_sessions')
-          .update({
-            session_status: 'completed',
-            ended_at: new Date().toISOString(),
-            transcript: (Array.isArray(transcript) ? transcript : [{ role: 'transcript', content: transcriptText }]) as Json,
-          })
-          .eq('id', sessionId);
+        const sessionOwner = sessionRow.user_id ?? null;
+        const requester = auth.userId ?? null;
 
-        if (sessionUpdateError) {
-          console.warn('[Evaluate API] Notice updating session status:', sessionUpdateError.message);
+        if (sessionOwner !== requester) {
+          return NextResponse.json(
+            { success: false, error: 'You do not have access to this interview session.' },
+            { status: 403 }
+          );
         }
 
-        const detailedCritiqueJson: Json = {
-          competency_scores: {
-            syntaxAccuracy: evaluation.competency_scores.syntaxAccuracy,
-            systemArchitecture: evaluation.competency_scores.systemArchitecture,
-            verbalCommunication: evaluation.competency_scores.verbalCommunication,
-            problemSolving: evaluation.competency_scores.problemSolving,
-            codeQuality: evaluation.competency_scores.codeQuality,
-          },
-          suggested_exercises: evaluation.suggested_exercises,
-          evaluated_at: new Date().toISOString(),
-        };
-
-        const { data: feedbackData, error: feedbackError } = await supabase
-          .from('interview_feedback')
-          .insert({
-            session_id: sessionId,
-            user_id: requester,
-            overall_score: evaluation.overall_score,
-            technical_score: evaluation.technical_score,
-            communication_score: evaluation.communication_score,
-            confidence_score: evaluation.confidence_score,
-            strengths: evaluation.strengths,
-            weaknesses: evaluation.weaknesses,
-            key_takeaways: evaluation.key_takeaways,
-            detailed_critique: detailedCritiqueJson,
-          })
-          .select('id')
-          .single();
-
-        if (feedbackError) {
-          console.warn('[Evaluate API] Supabase feedback record insertion note:', feedbackError.message);
-        } else if (feedbackData) {
-          feedbackId = feedbackData.id;
+        if (!sessionOwner && !guestTokenMatches(sessionRow.metadata, guestToken)) {
+          return NextResponse.json(
+            { success: false, error: 'You do not have access to this interview session.' },
+            { status: 403 }
+          );
         }
+      }
+    }
+
+    const evaluation = await evaluateInterviewTranscript(transcriptText, roleTitle);
+
+    let feedbackId: string | null = null;
+    if (persistSupabase && sessionRow) {
+      const supabase = persistSupabase;
+      const requester = auth.userId ?? null;
+
+      const { error: sessionUpdateError } = await supabase
+        .from('interview_sessions')
+        .update({
+          session_status: 'completed',
+          ended_at: new Date().toISOString(),
+          transcript: (Array.isArray(transcript) ? transcript : [{ role: 'transcript', content: transcriptText }]) as Json,
+        })
+        .eq('id', sessionId);
+
+      if (sessionUpdateError) {
+        console.warn('[Evaluate API] Notice updating session status:', sessionUpdateError.message);
+      }
+
+      const detailedCritiqueJson: Json = {
+        competency_scores: {
+          syntaxAccuracy: evaluation.competency_scores.syntaxAccuracy,
+          systemArchitecture: evaluation.competency_scores.systemArchitecture,
+          verbalCommunication: evaluation.competency_scores.verbalCommunication,
+          problemSolving: evaluation.competency_scores.problemSolving,
+          codeQuality: evaluation.competency_scores.codeQuality,
+        },
+        suggested_exercises: evaluation.suggested_exercises,
+        evaluated_at: new Date().toISOString(),
+      };
+
+      const { data: feedbackData, error: feedbackError } = await supabase
+        .from('interview_feedback')
+        .insert({
+          session_id: sessionId,
+          user_id: requester,
+          overall_score: evaluation.overall_score,
+          technical_score: evaluation.technical_score,
+          communication_score: evaluation.communication_score,
+          confidence_score: evaluation.confidence_score,
+          strengths: evaluation.strengths,
+          weaknesses: evaluation.weaknesses,
+          key_takeaways: evaluation.key_takeaways,
+          detailed_critique: detailedCritiqueJson,
+        })
+        .select('id')
+        .single();
+
+      if (feedbackError) {
+        console.warn('[Evaluate API] Supabase feedback record insertion note:', feedbackError.message);
+      } else if (feedbackData) {
+        feedbackId = feedbackData.id;
       }
     }
 

@@ -1,10 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateInterviewPrompt } from '@/lib/interview/gemini';
-import {
-  GUEST_SESSION_TOKEN_HEADER,
-  issueGuestSessionToken,
-  verifyGuestSessionToken,
-} from '@/lib/interview/guest-session';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import {
@@ -12,6 +7,11 @@ import {
   clientIdentifier,
   rateLimitHeaders,
 } from '@/lib/rate-limit';
+import {
+  createGuestToken,
+  guestMetadataWithToken,
+  guestTokenMatches,
+} from '@/lib/interview/guest-session';
 import type {
   CreateInterviewConfigRequest,
   CreateInterviewConfigResponse,
@@ -58,6 +58,7 @@ export async function POST(req: NextRequest) {
       tech_stack,
       question_count,
       session_id,
+      guest_token,
       interview_type = 'technical',
       duration_minutes = 15,
     } = body;
@@ -170,7 +171,7 @@ export async function POST(req: NextRequest) {
     if (session_id) {
       const { data: sessionData, error: sessionFetchError } = await (supabase
         .from('interview_sessions')
-        .select('id, config_id, user_id')
+        .select('id, config_id, user_id, metadata')
         .eq('id', session_id)
         .maybeSingle() as any);
 
@@ -181,7 +182,7 @@ export async function POST(req: NextRequest) {
             success: false,
             config_id: '',
             system_prompt: '',
-            error: 'Could not verify interview session.',
+            error: 'Could not verify interview session ownership.',
           },
           { status: 500 }
         );
@@ -197,7 +198,7 @@ export async function POST(req: NextRequest) {
             { status: 403 }
           );
         }
-        if (!sessionData.user_id && !verifyGuestSessionToken(session_id, req.headers.get(GUEST_SESSION_TOKEN_HEADER))) {
+        if (!sessionData.user_id && !guestTokenMatches(sessionData.metadata, guest_token)) {
           return NextResponse.json<CreateInterviewConfigResponse>(
             {
               success: false,
@@ -211,6 +212,9 @@ export async function POST(req: NextRequest) {
         existingConfigId = (sessionData as { config_id: string | null }).config_id;
       }
     }
+
+    // Guest sessions get a fresh credential; it is returned once and only its hash is stored.
+    const issuedGuestToken = userId ? null : createGuestToken();
 
     let configId = existingConfigId;
 
@@ -282,6 +286,7 @@ export async function POST(req: NextRequest) {
           user_id: userId,
           config_id: configId,
           session_status: 'idle',
+          ...(issuedGuestToken ? { metadata: guestMetadataWithToken(issuedGuestToken) } : {}),
         })
         .select('id')
         .single();
@@ -293,17 +298,15 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Guest sessions get a credential so later start/evaluate writes can be verified.
-    const guestSessionToken =
-      !userId && targetSessionId ? issueGuestSessionToken(targetSessionId) : undefined;
-
     return NextResponse.json<CreateInterviewConfigResponse>(
       {
         success: true,
         config_id: configId,
         session_id: targetSessionId || undefined,
+        ...(issuedGuestToken && targetSessionId && !session_id
+          ? { guest_token: issuedGuestToken }
+          : {}),
         system_prompt: systemPrompt,
-        guest_session_token: guestSessionToken,
       },
       { status: 201 }
     );
@@ -315,6 +318,12 @@ export async function POST(req: NextRequest) {
         config_id: '',
         system_prompt: '',
         error: error.message || 'Internal server error while creating interview configuration.',
+      },
+      { status: 500 }
+    );
+  }
+}
+ror: error.message || 'Internal server error while creating interview configuration.',
       },
       { status: 500 }
     );

@@ -2,8 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST as evaluateRouteHandler } from '@/app/api/interview/evaluate/route';
 import * as supabaseServer from '@/lib/supabase/server';
+import { hashGuestToken } from '@/lib/interview/guest-session';
 
 const SESSION_ID = '11111111-2222-4333-8444-555555555555';
+const GUEST_TOKEN = 'guest-token-for-tests';
 
 function makeSupabaseMock(ownerUserId: string | null = null) {
   const sessionEq = vi.fn().mockResolvedValue({ error: null });
@@ -79,6 +81,7 @@ describe('POST /api/interview/evaluate', () => {
       method: 'POST',
       body: JSON.stringify({
         sessionId: SESSION_ID,
+        guestToken: GUEST_TOKEN,
         transcript: 'Interviewer: Explain caching.\nCandidate: Use read-through caching with TTLs.',
         roleTitle: 'Backend Engineer',
       }),

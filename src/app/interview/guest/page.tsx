@@ -60,7 +60,12 @@ function GuestInterviewContent() {
   const hasEvaluatedRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
   const sessionAuthTokenRef = useRef<string | null>(null);
-  const guestSessionTokenRef = useRef<string | null>(null);
+  // Latest Supabase token, refreshed on every render. The token captured at start can expire mid-call.
+  const latestAccessTokenRef = useRef<string | null>(accessToken ?? null);
+  latestAccessTokenRef.current = accessToken ?? null;
+  const guestTokenRef = useRef<string | null>(null);
+  // Bumped on reset or a new start so an in-flight evaluation cannot touch the current session.
+  const evaluationGenerationRef = useRef(0);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -80,6 +85,7 @@ function GuestInterviewContent() {
     const activeSessionId = sessionIdRef.current;
     if (!activeSessionId) return;
 
+    const generation = evaluationGenerationRef.current;
     setIsEvaluating(true);
     const roleTitle = blueprintConfig.title;
     const transcript =
@@ -102,21 +108,20 @@ function GuestInterviewContent() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(sessionAuthTokenRef.current
-            ? { Authorization: `Bearer ${sessionAuthTokenRef.current}` }
-            : {}),
-          ...(guestSessionTokenRef.current
-            ? { 'x-guest-session-token': guestSessionTokenRef.current }
+          ...(latestAccessTokenRef.current
+            ? { Authorization: `Bearer ${latestAccessTokenRef.current}` }
             : {}),
         },
         body: JSON.stringify({
           sessionId: activeSessionId,
           transcript,
           roleTitle,
+          guestToken: guestTokenRef.current ?? undefined,
         }),
       });
 
       const data = await res.json();
+      if (generation !== evaluationGenerationRef.current) return;
       if (data.success && data.evaluation) {
         const evaluation: EvaluationPayload = data.evaluation;
         const portfolio: PortfolioExportData = {
@@ -158,7 +163,9 @@ function GuestInterviewContent() {
     } catch (err) {
       console.error('[Guest Interview] Failed auto-evaluation:', err);
     } finally {
-      setIsEvaluating(false);
+      if (generation === evaluationGenerationRef.current) {
+        setIsEvaluating(false);
+      }
     }
   }, [blueprintConfig.title, elapsedSeconds]);
 
@@ -177,8 +184,9 @@ function GuestInterviewContent() {
 
   const handleStartInterview = async () => {
     hasEvaluatedRef.current = false;
+    evaluationGenerationRef.current += 1;
+    guestTokenRef.current = null;
     sessionAuthTokenRef.current = accessToken ?? null;
-    guestSessionTokenRef.current = null;
     setElapsedSeconds(0);
     setReviewPortfolio(null);
     setIsReviewOpen(false);
@@ -207,6 +215,7 @@ function GuestInterviewContent() {
 
       if (data.success && data.session_id) {
         activeSessionId = data.session_id;
+        guestTokenRef.current = data.guest_token ?? null;
         systemPrompt = data.system_prompt;
       } else {
         console.warn('[Guest Interview] Could not create interview session:', data.error);
@@ -242,7 +251,7 @@ function GuestInterviewContent() {
       assistantOverrides,
       sessionId: activeSessionId,
       authToken: sessionAuthTokenRef.current ?? undefined,
-      guestSessionToken: guestSessionTokenRef.current ?? undefined,
+      guestToken: guestTokenRef.current ?? undefined,
     });
     setIsPreparing(false);
   };
@@ -254,6 +263,8 @@ function GuestInterviewContent() {
     setIsReviewOpen(false);
     setIsEvaluating(false);
     sessionIdRef.current = null;
+    evaluationGenerationRef.current += 1;
+    guestTokenRef.current = null;
     resetSession();
   };
 

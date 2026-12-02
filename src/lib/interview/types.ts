@@ -7,6 +7,7 @@ export interface CreateInterviewConfigRequest {
   tech_stack: string[];
   question_count: number;
   session_id?: string;
+  guest_token?: string;
   interview_type?: InterviewType;
   duration_minutes?: number;
 }
@@ -15,8 +16,8 @@ export interface CreateInterviewConfigResponse {
   success: boolean;
   config_id: string;
   session_id?: string;
-  /** Credential for guest sessions; must be sent back as `x-guest-session-token`. */
-  guest_session_token?: string;
+  /** Returned once for guest sessions; required later to act on that session. */
+  guest_token?: string;
   system_prompt: string;
   assistant_id?: string | null;
   error?: string;
@@ -28,6 +29,7 @@ export interface InitiateVapiSessionRequest {
   system_prompt?: string;
   assistant_id?: string;
   customer_phone_number?: string;
+  guest_token?: string;
   /**
    * Present when the browser already started the WebRTC call and is only
    * attaching the Vapi call id to the interview session.

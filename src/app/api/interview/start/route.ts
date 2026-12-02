@@ -3,14 +3,11 @@ import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { initiateVapiCall } from '@/lib/interview/vapi-server';
 import {
-  GUEST_SESSION_TOKEN_HEADER,
-  verifyGuestSessionToken,
-} from '@/lib/interview/guest-session';
-import {
   checkRateLimit,
   clientIdentifier,
   rateLimitHeaders,
 } from '@/lib/rate-limit';
+import { guestTokenMatches } from '@/lib/interview/guest-session';
 import type {
   InitiateVapiSessionRequest,
   InitiateVapiSessionResponse,
@@ -39,6 +36,7 @@ export async function POST(req: NextRequest) {
       assistant_id,
       customer_phone_number,
       vapi_call_id,
+      guest_token,
     } = body;
 
     if (!session_id || typeof session_id !== 'string') {
@@ -71,7 +69,7 @@ export async function POST(req: NextRequest) {
     // 1. Fetch target session record
     const { data: session, error: sessionError } = await supabase
       .from('interview_sessions')
-      .select('id, config_id, session_status, vapi_call_id, started_at, user_id')
+      .select('id, config_id, session_status, vapi_call_id, started_at, user_id, metadata')
       .eq('id', session_id)
       .maybeSingle();
 
@@ -112,8 +110,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Guest sessions (no owner) require the guest credential issued at creation.
-    if (!session.user_id && !verifyGuestSessionToken(session_id, req.headers.get(GUEST_SESSION_TOKEN_HEADER))) {
+    // Guest sessions have no owner id, so the per-session credential is the only proof of ownership.
+    if (!session.user_id && !guestTokenMatches(session.metadata, guest_token)) {
       return NextResponse.json<InitiateVapiSessionResponse>(
         {
           success: false,
@@ -139,17 +137,82 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { error: linkError } = await supabase
+      const callId = vapi_call_id.trim();
+
+      // A session can be linked to one call only. Re-sending the same id is a no-op.
+      if (session.vapi_call_id) {
+        if (session.vapi_call_id === callId) {
+          return NextResponse.json<InitiateVapiSessionResponse>(
+            {
+              success: true,
+              session_id,
+              vapi_call_id: callId,
+              assistant_id: assistant_id || null,
+            },
+            { status: 200 }
+          );
+        }
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: '',
+            error: 'This interview session is already linked to a different call.',
+          },
+          { status: 409 }
+        );
+      }
+
+      if (!['idle', 'connecting'].includes(session.session_status)) {
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: '',
+            error: `This interview session is ${session.session_status} and cannot accept a call.`,
+          },
+          { status: 409 }
+        );
+      }
+
+      // Conditional write so two concurrent link requests cannot both succeed.
+      const { data: linkedRows, error: linkError } = await supabase
         .from('interview_sessions')
         .update({
-          vapi_call_id: vapi_call_id.trim(),
+          vapi_call_id: callId,
           session_status: 'active',
           started_at: session.started_at || new Date().toISOString(),
           updated_at: new Date().toISOString(),
         })
-        .eq('id', session_id);
+        .eq('id', session_id)
+        .is('vapi_call_id', null)
+        .in('session_status', ['idle', 'connecting'])
+        .select('id');
+
+      if (!linkError && (!linkedRows || linkedRows.length === 0)) {
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: '',
+            error: 'This interview session was modified concurrently. Please retry.',
+          },
+          { status: 409 }
+        );
+      }
 
       if (linkError) {
+        if (linkError.code === '23505') {
+          return NextResponse.json<InitiateVapiSessionResponse>(
+            {
+              success: false,
+              session_id,
+              vapi_call_id: '',
+              error: 'This call is already linked to another interview session.',
+            },
+            { status: 409 }
+          );
+        }
         console.error('[InterviewStartRoute] Failed to link Vapi call to session:', linkError);
         return NextResponse.json<InitiateVapiSessionResponse>(
           {

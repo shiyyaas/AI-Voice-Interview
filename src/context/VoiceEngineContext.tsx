@@ -32,7 +32,7 @@ export interface VoiceEngineContextValue {
     assistantOverrides?: Record<string, unknown>;
     sessionId?: string;
     authToken?: string;
-    guestSessionToken?: string;
+    guestToken?: string;
   }) => Promise<boolean>;
   endSession: () => Promise<void>;
   interruptSession: () => void;
@@ -74,7 +74,7 @@ export function VoiceEngineProvider({
   const initialConfigRef = useRef<VoiceEngineConfig>(initialConfig);
   const activeSessionIdRef = useRef<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
-  const guestSessionTokenRef = useRef<string | null>(null);
+  const guestTokenRef = useRef<string | null>(null);
 
   const linkCallToSession = useCallback((vapiCallId: string) => {
     const sessionId = activeSessionIdRef.current;
@@ -84,14 +84,15 @@ export function VoiceEngineProvider({
     if (authTokenRef.current) {
       headers.Authorization = `Bearer ${authTokenRef.current}`;
     }
-    if (guestSessionTokenRef.current) {
-      headers['x-guest-session-token'] = guestSessionTokenRef.current;
-    }
 
     void fetch('/api/interview/start', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ session_id: sessionId, vapi_call_id: vapiCallId }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        vapi_call_id: vapiCallId,
+        ...(guestTokenRef.current ? { guest_token: guestTokenRef.current } : {}),
+      }),
     })
       .then(async (res) => {
         if (!res.ok) {
@@ -177,7 +178,7 @@ export function VoiceEngineProvider({
 
       activeSessionIdRef.current = config?.sessionId ?? null;
       authTokenRef.current = config?.authToken ?? null;
-      guestSessionTokenRef.current = config?.guestSessionToken ?? null;
+      guestTokenRef.current = config?.guestToken ?? null;
 
       const result = await serviceRef.current.start({
         assistantId: config?.assistantId,
