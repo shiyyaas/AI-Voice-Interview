@@ -170,6 +170,7 @@ export function VoiceEngineProvider({
       assistantOverrides?: Record<string, unknown>;
       sessionId?: string;
       authToken?: string;
+      guestSessionToken?: string;
     }): Promise<boolean> => {
       setError(null);
       setCallId(null);
