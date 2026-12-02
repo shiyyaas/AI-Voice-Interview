@@ -32,6 +32,7 @@ export interface VoiceEngineContextValue {
     assistantOverrides?: Record<string, unknown>;
     sessionId?: string;
     authToken?: string;
+    guestSessionToken?: string;
   }) => Promise<boolean>;
   endSession: () => Promise<void>;
   interruptSession: () => void;
@@ -73,6 +74,7 @@ export function VoiceEngineProvider({
   const initialConfigRef = useRef<VoiceEngineConfig>(initialConfig);
   const activeSessionIdRef = useRef<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
+  const guestSessionTokenRef = useRef<string | null>(null);
 
   const linkCallToSession = useCallback((vapiCallId: string) => {
     const sessionId = activeSessionIdRef.current;
@@ -81,6 +83,9 @@ export function VoiceEngineProvider({
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (authTokenRef.current) {
       headers.Authorization = `Bearer ${authTokenRef.current}`;
+    }
+    if (guestSessionTokenRef.current) {
+      headers['x-guest-session-token'] = guestSessionTokenRef.current;
     }
 
     void fetch('/api/interview/start', {
@@ -172,6 +177,7 @@ export function VoiceEngineProvider({
 
       activeSessionIdRef.current = config?.sessionId ?? null;
       authTokenRef.current = config?.authToken ?? null;
+      guestSessionTokenRef.current = config?.guestSessionToken ?? null;
 
       const result = await serviceRef.current.start({
         assistantId: config?.assistantId,

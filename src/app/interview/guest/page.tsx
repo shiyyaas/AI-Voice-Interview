@@ -60,6 +60,7 @@ function GuestInterviewContent() {
   const hasEvaluatedRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
   const sessionAuthTokenRef = useRef<string | null>(null);
+  const guestSessionTokenRef = useRef<string | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -103,6 +104,9 @@ function GuestInterviewContent() {
           'Content-Type': 'application/json',
           ...(sessionAuthTokenRef.current
             ? { Authorization: `Bearer ${sessionAuthTokenRef.current}` }
+            : {}),
+          ...(guestSessionTokenRef.current
+            ? { 'x-guest-session-token': guestSessionTokenRef.current }
             : {}),
         },
         body: JSON.stringify({
@@ -174,6 +178,7 @@ function GuestInterviewContent() {
   const handleStartInterview = async () => {
     hasEvaluatedRef.current = false;
     sessionAuthTokenRef.current = accessToken ?? null;
+    guestSessionTokenRef.current = null;
     setElapsedSeconds(0);
     setReviewPortfolio(null);
     setIsReviewOpen(false);
@@ -237,6 +242,7 @@ function GuestInterviewContent() {
       assistantOverrides,
       sessionId: activeSessionId,
       authToken: sessionAuthTokenRef.current ?? undefined,
+      guestSessionToken: guestSessionTokenRef.current ?? undefined,
     });
     setIsPreparing(false);
   };
