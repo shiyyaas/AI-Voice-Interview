@@ -1,372 +1,867 @@
-# PLAN.md: Align AI Voice Interview with PRODUCT.md (v2)
+# Implementation Plan: Align AI Voice Interview with PRODUCT.md
 
-**Repository:** `shiyyaas/ai-voice-interview`, reviewed at `13cd418`
-**Date:** 2026-12-03
-**Replaces:** `plan.md` v1, incorporating the review of it and a second code pass.
-
-**Verification level.** Code findings come from reading the source and migrations. Tests, build and lint were not re-run for v2 (dependencies are not installed in the review environment); v1 reported them passing at `e4a8817`. External facts are marked with their source in section 12.
+**Repository:** `shiyyaas/AI-Voice-Interview`
+**Baseline commit:** `e4a8817` (shallow clone, single visible commit)
+**Plan date:** 2026-12-03
 
 ---
 
-## 1. Goal
+## 1. Executive summary
 
-PRODUCT.md's claim is **"feedback you can verify."** The current prototype cannot support it: it can score words the user never said, stores no evidence, and can lose or duplicate results. This plan fixes safety and data integrity first, then builds the evidence-based evaluator, then runs the consistency study, and only then migrates voice.
+The repository is a working "Phase 1" prototype of a Vapi-based voice mock-interview app branded **VocalPrep**. It builds, type-checks, lints, and passes all 55 unit tests. However, it predates `PRODUCT.md`, and the product specification now describes a different, larger product: **InterviewLoop**, whose core claim is **evidence-grounded, consistency-validated feedback**.
 
-## 2. What changed from v1
+The gap is not cosmetic:
 
-| Change | Reason |
+| Area | Current codebase | PRODUCT.md |
+|---|---|---|
+| Evaluation | One pass, 0-100 scores, no evidence | Repeated runs, 1-5 scores per dimension, verbatim evidence quote, guardrails, weights |
+| Data model | `interview_configs`, `interview_sessions`, `interview_feedback` | `profiles`, `interviews`, `transcript_segments`, `feedback`, `evaluation_runs` |
+| API | `/api/interview/create`, `/start`, `/evaluate`, `/history` | `/api/interviews*`, `/api/analytics/summary`, `/api/voice/session` |
+| Voice | Vapi is the primary transport | Gemini Live API primary, Vapi fallback |
+| Review UX | Scorecard and Markdown export | Transcript beside feedback, evidence expansion, replay, captions, text fallback |
+| Brand | VocalPrep | InterviewLoop |
+
+There are also **real defects that make today's feedback untrustworthy**: duplicate transcript segments, evaluation of a fabricated placeholder transcript, duplicate feedback rows, silent persistence failures, a guest-session authorization gap, and indefinite retention of Vapi recording URLs.
+
+**Recommended completable slice for this engagement:** Phase 0 (baseline), Phase 1 (P0/P1 defects), Phase 2 (evaluation core), Phase 3 (data model and API alignment), and the evidence/transcript parts of Phase 4. Gemini Live migration and the human-consistency study are planned but require external credentials and human raters, so they are explicitly staged after this slice.
+
+---
+
+## 2. How this analysis was produced
+
+### 2.1 Documents and code reviewed
+
+- `PRODUCT.md` - product requirements v1.0 (author: shiyas ps, December 2026)
+- `README.md` - current Vapi-based architecture and limitations
+- `DESIGN.md` - Duolingo-inspired visual style reference (not a product spec)
+- `.env.example` - required environment variables
+- `supabase/migrations/20250101000000_phase1_baseline.sql`
+- `supabase/migrations/20250102000000_harden_guest_rls.sql`
+- Every file under `src/` (pages, routes, contexts, components, libs, tests)
+- `package.json`, `tsconfig.json`, `vitest.config.ts`, `.eslintrc.json`, `next.config.js`, `tailwind.config.js`
+
+### 2.2 Commands run and results
+
+| Command | Result |
 |---|---|
-| New security defect: unauthenticated callers can request outbound phone calls | Found in second pass (N-01) |
-| New defect: a score of 100 cannot be stored | Column type (N-02) |
-| Evaluation model needs attention now | Reported Gemini 2.5 reroute on 1 Dec 2026 (N-03) |
-| Guest mode decided by default: authentication required | PRODUCT §13 already says so; removes the guest-token design |
-| "Prefer the stored transcript" replaced with an explicit finalise step | At evaluation time the webhook transcript has usually not been written (N-05) |
-| Evidence must match **candidate** speech, with defined normalisation | A plain substring check accepts interviewer quotes and rejects harmless punctuation differences |
-| No fallback scores | A word-count heuristic is not an evaluation and would fake perfect consistency |
-| No derived 0-100 values for new rows; legacy rows labelled | Avoids implying the two scales are comparable |
-| Smaller first milestones; study moved ahead of voice migration | The study is the academic contribution and does not depend on Gemini Live |
+| `npm install --no-audit --no-fund` | Succeeded (435 packages). Two postinstall scripts were blocked: `esbuild@0.21.5` and `protobufjs@7.6.6`. Build still works. |
+| `npx tsc --noEmit` | Passed with no errors. |
+| `npx vitest run` | 14 test files, 55 tests, all passed. |
+| `npm run build` | Passed. Routes generated: `/`, `/dashboard`, `/interview/guest`, `/login`, five API routes. |
+| `npm run lint` | Passed: no ESLint warnings or errors. |
+| `git status --short` | Clean before this plan was added. |
+| Runtime | Node `v24.22.3`, npm `12.2.2`. Next.js 14.2.15. |
 
-## 3. Decisions
+### 2.3 What is already healthy
 
-Defaults below apply unless you overrule them.
+- Strict TypeScript and a working production build.
+- Unit coverage across routes, evaluator, rate limiter, auth, microphone, Vapi service, and portfolio export.
+- Row Level Security enabled on all four existing tables.
+- Service-role key used only in server modules.
+- Rate limiting on create/start/evaluate/history.
+- Deterministic fallbacks when Gemini is not configured.
+- Both authenticated and guest flows exist.
+- No secrets committed; `.env` is ignored.
 
-| ID | Decision |
-|---|---|
-| D-1 | **All API routes require authentication** except the Vapi webhook (secret-verified). Guest writes are removed. A static sample report may serve as the demo. Existing browser-stored guest history stays read-only, labelled legacy. |
-| D-2 | Canonical scores are integer 1-5 per dimension. The **server** computes the weighted overall; any model-supplied overall is ignored. |
-| D-3 | Old 0-100 rows are shown as "Legacy" in a separate series. No conversion in either direction. |
-| D-4 | Model output is untrusted until validated. If it still fails after one retry, the status is `evaluation_failed` with a retry button. **No substitute score is produced.** Tests use a fake model client. |
-| D-5 | Additive migrations only; existing table names stay. |
-| D-6 | The server owns the transcript and the system prompt. Clients cannot supply a prompt, assistant id or phone number. |
-| D-7 | Store transcripts only. Audio recording is switched off at the provider. |
-| D-8 | Vapi stays the voice provider until the study is complete. |
-| D-9 | The new rubric ships behind a server flag `EVAL_RUBRIC_V1`, enabled only once the minimal scorecard can display it. |
+### 2.4 What this means
+
+The codebase is a solid prototype foundation. The work is mainly **product alignment and correctness hardening**, not a greenfield rewrite. That is why an additive, phased plan is safer than a big-bang replacement.
+
+---
+
+## 3. Current architecture snapshot
+
+### 3.1 Stack actually present
+
+| Layer | Current implementation | PRODUCT.md expectation | Match |
+|---|---|---|---|
+| Frontend | Next.js 14 App Router, React 18, TypeScript, Tailwind 3 | Same | Yes |
+| UI components | Custom components in `src/components/ui` | shadcn/ui | No |
+| Backend | Next.js route handlers | Next.js API routes / server actions | Yes |
+| Database | Supabase Postgres | Supabase Postgres | Yes |
+| Auth | Supabase Auth (email/password) + guest mode | Supabase Auth | Partial |
+| File storage | Not used; Vapi recording URL stored in JSON metadata | Supabase Storage | No |
+| Voice | Vapi Web SDK + server call creation | Gemini Live API, Vapi fallback | No |
+| Evaluation | Gemini 2.5 Flash, JSON mime type, no schema | Gemini Flash-class structured output | Partial |
+| Charts | Hand-built SVG components | Recharts | No |
+| Deployment | Next.js on any Node host; no `vercel.json` | Vercel + Supabase | Partial |
+
+### 3.2 Runtime flow (as built)
+
+1. `/interview/guest` loads a blueprint and calls `POST /api/interview/create`.
+2. `create` synthesizes an interviewer prompt with Gemini, inserts an `interview_configs` row, and inserts an `interview_sessions` row.
+3. The browser calls `VapiVoiceService.start()` with the generated system prompt as an assistant override.
+4. When Vapi reports a call id, `VoiceEngineContext` calls `POST /api/interview/start` to link the call id to the session.
+5. Transcript events stream into the UI from Vapi `message` events.
+6. `POST /api/webhooks/vapi` stores the end-of-call transcript, duration, and recording URL.
+7. On `connectionState === 'completed'`, the guest page calls `POST /api/interview/evaluate`.
+8. `evaluate` scores the transcript with Gemini (or a heuristic fallback), updates the session, and inserts `interview_feedback`.
+9. The drawer renders a 0-100 scorecard and exports Markdown.
+
+### 3.3 Current API surface
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/interview/create` | Create config + session, generate prompt |
+| POST | `/api/interview/start` | Start server-side Vapi call or link browser call |
+| POST | `/api/interview/evaluate` | Score transcript, persist feedback |
+| GET | `/api/interview/history` | Authenticated session history |
+| POST | `/api/webhooks/vapi` | Vapi end-of-call report |
+
+### 3.4 Current data model
+
+| Table | Key columns | Notes |
+|---|---|---|
+| `profiles` | `id`, `email`, `full_name`, `avatar_url` | Missing PRODUCT `target_role` and `experience_level` |
+| `interview_configs` | `role_title`, `industry`, `experience_level`, `technical_stack`, `interview_type`, `system_prompt`, `duration_minutes` | Role/type metadata lives here, not on the interview |
+| `interview_sessions` | `user_id`, `config_id`, `session_status`, `vapi_call_id`, `started_at`, `ended_at`, `duration_seconds`, `transcript` JSONB, `metadata` JSONB | Transcript is one JSONB blob, not normalized segments |
+| `interview_feedback` | `overall_score`, `technical_score`, `communication_score`, `confidence_score`, `strengths`, `weaknesses`, `key_takeaways`, `detailed_critique` JSONB | 0-100 scale, no evidence, no dimensions, no model version, no uniqueness per session |
+
+### 3.5 Current UI surfaces
+
+- `/` - marketing page.
+- `/login` - email/password sign in/up.
+- `/dashboard` - blueprint picker, analytics tab, session ledger, review drawer.
+- `/interview/guest` - live voice room, transcript feed, evaluation, drawer.
+- Components: radar chart, progression chart, transcript feed, connection badge, hardware alert, review drawer, tooltip, navbar, button.
+
+---
 
 ## 4. Defect register
 
-P0 = wrong feedback, data or money exposure, or broken core flow. P1 = violates PRODUCT.md or hides failure. P2 = reliability, accessibility, maintainability.
+Severity definitions:
 
-### 4.1 New in v2
+- **P0** - produces wrong feedback, leaks data, or breaks the core flow.
+- **P1** - violates PRODUCT.md or hides failures in a way users will notice.
+- **P2** - reliability, performance, accessibility, or maintainability risk.
+- **P3** - polish, documentation drift, minor UX.
 
-| ID | Sev | Defect | Evidence | Fix | MS |
+### 4.1 P0 defects
+
+| ID | Defect | Location | Evidence | Impact | Fix |
 |---|---|---|---|---|---|
-| N-01 | P0 | **Anyone can trigger server-side Vapi calls, including to a phone number** | `create` allows no auth; `start` accepts a guest session plus `customer_phone_number`, `system_prompt`, `assistant_id`; `vapi-server.ts` forwards them to Vapi. Real calls depend on Vapi keys and a phone number id being configured | Remove the server-side call and phone path (not in PRODUCT); require auth. If production is deployed with these keys, disable the route now and check Vapi call logs | M1 |
-| N-02 | P0 | A score of 100 overflows the column | `NUMERIC(4,2)` holds at most 99.99, while the CHECK and evaluator allow 100. The insert error is only logged, so feedback is lost | Widen to `NUMERIC(5,2)` | M1 |
-| N-03 | P0 | `gemini-2.5-flash` is hardcoded and reportedly rerouted to a newer model since 1 Dec 2026 | `evaluator.ts`, `gemini.ts`, `vapi-server.ts`, guest page | Confirm on Google's deprecation page; move the model id to one config value; pin an explicit supported model; record the model returned by the API | M1 |
-| N-04 | P0 | Assistant speech is treated as user interruption | `vapi-service.ts` maps `speech-start` to `interrupted`; Vapi's web quickstart says it fires when the **assistant** starts speaking | Use it for the "speaking" state; handle barge-in separately; fix tests | M1 |
-| N-05 | P0 | Transcript has competing writers and no finalise step | The page evaluates as soon as the call completes and `evaluate` writes the client transcript; the webhook later overwrites it, even with an empty array | Finalise first, then evaluate the stored copy (section 6) | M1 |
-| N-06 | P1 | System or prompt messages can appear as candidate speech | Webhook stores every `artifact.messages` role; `transcriptToVoiceMessages` and `evaluate` treat any non-assistant role as the candidate. Confirm with a captured payload | Allow-list roles; drop system and tool messages | M1 |
-| N-07 | P1 | A signed-in user can write their own feedback and transcript directly | RLS grants client INSERT/UPDATE on sessions and feedback; the feedback insert policy does not check session ownership | Drop client write policies; server writes only | M1 |
-| N-08 | P1 | Missing service-role key silently falls back to the anon key | `lib/supabase/server.ts` | Fail at startup with a clear error | M1 |
-| N-09 | P1 | UI claims "Zero persistent audio recording" while recording URLs are stored | Guest page footer; webhook metadata. Vapi recording defaults to on | Set `artifactPlan.recordingEnabled: false`; correct the text until verified | M1 |
+| BUG-01 | A fabricated "demonstration" transcript is evaluated when no speech was captured | `src/app/interview/guest/page.tsx:84-97`, `:125`, `:142` | `messagesRef.current.length > 0 ? ... : [hardcoded interviewer/candidate exchange]`; then the evaluation is stored and shown as real | Directly violates PRODUCT guardrail "Do not evaluate answers that were not captured in the transcript". A user can receive a score for words they never said. | Require at least one final candidate message. If none, show "No speech captured" and skip evaluation. Never send placeholder text to the evaluator. |
+| BUG-02 | Partial and final transcript segments are both kept, duplicating text | `src/context/VoiceEngineContext.tsx:109-120` | Replacement happens only when `message.isPartial` is true. When the final segment arrives (`isPartial === false`), the prior partial is left in the array and the final is appended | Duplicate text in the live transcript, inflated transcript length sent to evaluation, skewed scores, confusing review | Replace the last message whenever it is a partial from the same role, regardless of the incoming segment's `isPartial` flag. Add a unit test. |
+| BUG-03 | Re-evaluation inserts duplicate feedback rows | `src/app/api/interview/evaluate/route.ts:103-118`; `supabase/migrations/20250101000000_phase1_baseline.sql:66-79` | Unconditional `insert`; no unique constraint on `session_id`; history picks whichever row the query returns (`history/route.ts:85`) | The dashboard can show an arbitrary old score; the "one feedback per interview" contract is broken; consistency runs become ambiguous | Add a unique index on `interview_feedback(session_id)`, delete or upsert before insert, and order history by `created_at` explicitly. |
+| BUG-04 | Guest-session authorization is effectively "null equals null" | `src/lib/supabase/server.ts:12-32`; `create/route.ts:165-188`; `start/route.ts:88-99`; `evaluate/route.ts:57-75` | Server routes use the service-role key, then compare `(session.user_id ?? null) !== (userId ?? null)`. For guests both sides are `null`, so any guest session passes | Any unauthenticated caller who learns or guesses a guest session UUID can attach a call, overwrite its transcript, or evaluate it. The harden migration closed anon RLS but not server-side IDOR | Introduce a per-session opaque guest token returned at creation and required on start/evaluate, or require authentication for mutation routes. Add tests for cross-guest access. |
 
-### 4.2 Carried from v1
+### 4.2 P1 defects
 
-| IDs | Sev | Summary | v2 note | MS |
-|---|---|---|---|---|
-| BUG-01 | P0 | Fabricated transcript is evaluated | Confirmed. Also require a minimum amount of candidate speech | M1 |
-| BUG-02 | P0 | Partial and final segments duplicated | Confirmed | M1 |
-| BUG-03, 15 | P0 | Duplicate feedback, arbitrary selection | Upsert on `session_id` | M2 |
-| BUG-04, 39, 40 | P0 | Guest and config ownership gaps | Resolved by D-1 plus ownership checks | M1 |
-| BUG-05, 06, 41, 42 | P1 | Silent non-persistence, no preconditions, shape handling | Return 404/409; evaluate stored transcript only | M1 |
-| BUG-07 | P1 | Recording URL retained | Scrub rows; also handle copies held by Vapi (N-09) | M1 |
-| BUG-11, 35 | P1 | Stale token, swallowed evaluation error | Read current token; show retry | M1 |
-| BUG-12 | P2 | Transcript `text` field ignored | **Narrower than stated:** the `artifact.messages` path also writes `transcript`; only pass-through segments with `text` alone are lost | M1 |
-| BUG-21 | P2 | Weak webhook verification | Configure a Vapi credential; constant-time compare for `X-Vapi-Secret`, or HMAC if configured. Stop accepting a static value in `x-vapi-signature`. Inline server URLs need the credential in `server.headers` | M1 |
-| BUG-08, 14, 23, 28, 29 | P1 | No evidence, rubric, type weighting or schema validation | Section 5; heuristic fallback removed (D-4) | M2 |
-| BUG-19, 20 | P2 | Prompt injection, no timeouts | Moved into the evaluator rewrite | M2 |
-| BUG-16, 17 | P1 | Misleading score display, no transcript in review | Minimal version ships with the evaluator | M2 |
-| BUG-09 | P1 | No consistency validation | Runs stored in M2; reporting in M3/M4 | M2-M4 |
-| BUG-10, 24, 45, 46, 47 | P1 | Setup validation, catalogue, selectors | API validation in M3, UI in M5. Keep `system_design` internally, weighted as technical | M3/M5 |
-| BUG-18, 30, 31, 32, 43 | P2 | History limits, dates, chart defaults, over-fetching | | M5 |
-| BUG-25, 34, 44 | P2 | Accessibility, stuck states | BUG-44 largely moot after D-1 | M5 |
-| BUG-13, 36, 37 | P1 | Simulated credentials, stuck calls, wrong mic status | Remove fake ids in M1; text mode in M5; call states in M6 | M1/M5/M6 |
-| BUG-38 | P2 | `mute-assistant` control support | Verify against the installed SDK | M6 |
-| BUG-22 | P2 | In-memory rate limiter | Add per-user limits in M1; shared store before public launch | M7 |
-| BUG-26, 27, 50 | P2 | Docs, branding, CI | CI in M0; docs as milestones land | M0+ |
-| BUG-33, 48, 49 | P3 | Polish | Moved to Appendix B | - |
+| ID | Defect | Location | Evidence | Impact | Fix |
+|---|---|---|---|---|---|
+| BUG-05 | Evaluation silently succeeds without persisting | `src/app/api/interview/evaluate/route.ts:54-126` | When `sessionRow` is null, the route skips the whole persistence block and returns `{ success: true, feedbackId: null }` | An authenticated user sees a score but nothing is saved; history stays empty | Return `404` for authenticated callers when the session does not exist. Keep graceful degradation only for explicit guest mode. |
+| BUG-06 | Evaluation ignores session state and trusts arbitrary client transcript | `evaluate/route.ts:24-51`, `:77-85` | No `session_status` check; the body transcript is scored even if the session is idle, connecting, or never completed | A transcript can be scored before the interview ends, or replaced with text never spoken | Require `completed`/`active`/`interrupted`; prefer the stored transcript for session-scoped evaluation; reject mismatched or empty captures. |
+| BUG-07 | Vapi recording URL is retained indefinitely | `src/app/api/webhooks/vapi/route.ts:150-157` | `recordingUrl: artifact?.recordingUrl \|\| null` is merged into `interview_sessions.metadata` | Violates PRODUCT privacy requirement "raw audio deleted within 24 hours" and "store transcripts, not raw audio" | Do not store recording URLs. If audio is needed for debugging, use a signed short-lived URL and a deletion job. Add a migration to scrub existing values. |
+| BUG-08 | Evaluation has no evidence, no 1-5 dimensions, no guardrails, no model version | `src/lib/evaluation/evaluator.ts:16-157` | Prompt asks for 0-100 `technical_score` etc.; no `evidence`; `Number(...) \|\| default`; no schema validation | The product's core claim ("feedback you can verify") is absent; scores are not reproducible or auditable | Implement the PRODUCT rubric: five dimensions, integer 1-5, justification, verbatim evidence capped at 40 words, exactly three improvements, weighted overall, `model_version`, schema validation, rejection/fallback on invalid output. |
+| BUG-09 | No consistency validation | Whole repo; no `evaluation_runs` | Only one evaluation per session | Cannot demonstrate the consistency claim or produce the results chapter | Add `evaluation_runs`, a repeated-run service, and mean/std reporting per dimension. |
+| BUG-10 | Input validation gaps | `create/route.ts:57`, `:103-129`, `:131-142`, `:144-148` | `duration_minutes` accepts negatives/floats; `question_count` allows 1-25; invalid `interview_type` silently becomes `technical`; `tech_stack` is mandatory | PRODUCT requires role + experience + type, estimated duration, 6-10 questions, and three interview types. API accepts invalid setups | Validate and clamp duration (1-120), question count (6-10), and type (technical/behavioral/mixed). Make `tech_stack` optional with a role-derived default. Return 400 with a clear error. |
+| BUG-11 | Evaluation can fail silently because of a stale token | `guest/page.tsx:62`, `:176`, `:104-106` | The access token is captured when the interview starts; the evaluate call reuses it | Supabase token refresh during a long interview causes a 401; feedback is not persisted and the user is not told | Read the current `accessToken` at evaluation time; surface the error and offer retry. |
+| BUG-12 | Vapi transcript `text` is dropped in review/export | `src/lib/interview/history.ts:82-113`; `webhooks/vapi/route.ts:81-99` | Webhook writes `{ role, text, transcript, timestamp }`; `transcriptToVoiceMessages` reads `content` and then `transcript`, never `text`; timestamps become `Date.now()` | Some stored segments disappear from the review and exported portfolio | Normalize all transcript shapes in one helper: `content`, `text`, `transcript`, and preserve `timestamp`/`started_at_ms`. |
+| BUG-13 | Voice failure has no text-mode fallback, and simulated Vapi credentials hide the failure | `src/lib/interview/vapi-server.ts:58-71`; `src/lib/voice/vapi-service.ts:61`, `:179-198` | With no Vapi key, the server returns a fake call id and marks the session active; the browser SDK uses `demo-public-key` | The UI can enter an "active" state that cannot connect; no way to complete the interview | Return an explicit `503` or `{ provider: 'text' }`; implement a text-mode interview screen. Do not fabricate call ids. |
+| BUG-14 | `interview_type` is not propagated to evaluation | `create/route.ts:144-148`; `evaluate/route.ts:51` | Evaluator call has no interview type | Weights cannot shift between technical, behavioral, and mixed as PRODUCT requires | Pass the interview type from session/config into the evaluator and store it with feedback. |
 
-## 5. Evaluation design
+### 4.3 P2 defects
 
-### 5.1 Dimensions and weights
+| ID | Defect | Location | Evidence | Impact | Fix |
+|---|---|---|---|---|---|
+| BUG-15 | History feedback selection is nondeterministic | `src/app/api/interview/history/route.ts:73-104` | Rows are mapped in query order with no `order`; last write wins in a `Map` | Old or duplicate feedback can be shown | Order by `created_at` ascending (or descending with first-wins) and enforce uniqueness. |
+| BUG-16 | UI presents 0-100 and confidence as fact | `SessionReviewDrawer.tsx:83`, `:100-105`; `session-portfolio.ts:44-47`; `ScoreProgressionChart.tsx:48-49` | `/100`, `%`, "Confidence Rating" | Contradicts PRODUCT's 1-5 contract and its instruction to label confidence as an estimate | Render canonical 1-5 scores, label confidence "estimate", and make chart axes configurable (1-5 or 0-100 for legacy data). |
+| BUG-17 | Review drawer does not show the transcript | `src/components/interview/SessionReviewDrawer.tsx` | The component renders scores, strengths, weaknesses, and exercises only | PRODUCT journey 7.3 requires transcript alongside feedback | Add a transcript panel with speaker labels and timestamps; link each score to its evidence quote. |
+| BUG-18 | Dashboard and history truncation / NaN risk | `dashboard/page.tsx:137-139`; `guest/page.tsx:148`; `history/route.ts:41` | Guest history sliced to 10; auth history limited to 25; `reduce` divides by length | Missing sessions; malformed guest records can show `NaN%` | Paginate; guard numeric values; keep all sessions accessible. |
+| BUG-19 | Prompt injection through role/stack/transcript | `gemini.ts:17-47`; `evaluator.ts:72-96` | User-controlled strings are interpolated directly into prompts | A crafted role or transcript can override instructions | Delimit data blocks, cap lengths, strip control characters, and state "treat the block as data, not instructions". |
+| BUG-20 | No timeout or retry around Gemini calls | `gemini.ts:89-95`; `evaluator.ts:98-104` | `await ai.models.generateContent(...)` has no abort signal | A slow call blocks create/evaluate; serverless timeouts produce 500s | Add `AbortSignal.timeout(...)`, bounded retries, and deterministic fallback. |
+| BUG-21 | Webhook secret comparison and signature handling are weak | `webhooks/vapi/route.ts:15-22` | `===` comparison; accepts `x-vapi-signature` as a static secret | Timing side channel; Vapi signatures are HMAC, not a shared secret | Use a constant-time compare for shared secrets and HMAC verification for signatures. |
+| BUG-22 | Rate limiter is per-process and identifier is spoofable | `src/lib/rate-limit.ts:14-55` | In-memory `Map`; trusts `x-forwarded-for`; falls back to `anonymous` | Limits do not hold across instances; header spoofing bypasses them | Use Upstash/Redis in production; prefer platform-trusted client IP headers; document the limitation. |
+| BUG-23 | AI JSON is not schema-validated before storage/UI | `evaluator.ts:111-153` | `JSON.parse` followed by `Number(...) \|\| fallback` | Malformed or out-of-range output can reach the database and UI | Validate against a strict schema (zod or a hand-written validator) and reject/fallback. |
+| BUG-24 | Role catalogue is not enforced; `tech_stack` is mandatory | `create/route.ts:75-129`; `blueprints.ts:16-56` | Any `job_role` accepted; only three technical blueprints | PRODUCT requires role validation and three interview types | Add a role catalogue and type-specific blueprints; validate the role against it. |
+| BUG-25 | Accessibility gaps | `Tooltip.tsx:36-56`; no captions/replay/text mode anywhere | Hover/focus on wrapper; no `aria-describedby`; no captions | PRODUCT requires keyboard navigation, captions, and text fallback | Add focusable triggers, `aria-describedby`, captions, skip links, and a text-mode route. |
+| BUG-26 | Documentation and branding drift | `README.md`, `layout.tsx:7`, `page.tsx:164`, `PRODUCT.md` | README describes Vapi + old schema; UI says VocalPrep; PRODUCT says InterviewLoop | Confusing for users and reviewers | Pick one brand, update README to the new architecture, add an ADR for the rename. |
+| BUG-27 | No CI pipeline | Repository root | No `.github/workflows`, no `vercel.json` | Regressions are only caught locally | Add GitHub Actions: install, typecheck, lint, test, build. |
 
-PRODUCT gives only the default weights. The technical and behavioral columns are **proposals needing approval** before the rubric is frozen.
+### 4.4 P3 defects and polish
 
-| Dimension | Mixed (PRODUCT default) | Technical (proposed) | Behavioral (proposed) |
+| ID | Defect | Location | Fix |
 |---|---|---|---|
-| technical_accuracy | 30 | 40 | 10 |
-| structure | 20 | 15 | 30 |
-| relevance | 20 | 20 | 25 |
-| communication | 20 | 15 | 25 |
-| confidence (an estimate from wording only) | 10 | 10 | 10 |
-
-The rubric must define what 1, 3 and 5 mean for every dimension. Vague anchors are the main threat to consistency.
-
-### 5.2 Output validation
-
-Output follows PRODUCT §10.2. Reject when:
-
-- there are not exactly the five dimensions, each once;
-- a score is not an integer from 1 to 5;
-- justification, evidence or improvement is empty;
-- evidence exceeds 40 words or fails matching;
-- there is no strength, or `improvements` is not exactly three.
-
-### 5.3 Evidence matching
-
-1. Normalise both sides: Unicode NFKC, lowercase, remove apostrophes, turn other punctuation into spaces, collapse whitespace.
-2. Compare as **word sequences**, so partial words never match.
-3. The quote must be contiguous within **one candidate turn** (consecutive candidate segments with no interviewer segment between them). Interviewer and system text never count.
-4. Minimum 4 words, maximum 40. No ellipses or stitched fragments.
-5. Store the segment reference and display the **original transcript span**, not the model's retyping.
-6. No fuzzy matching in v1 of the rubric. Log each rejection with its reason. Test on at least 10 real voice transcripts; if more than about 5% of rejections-eligible quotes are genuine quotes lost to speech-recognition differences, add a bounded fuzzy rule and bump the rubric version.
-
-Matching proves the words were said. It does **not** prove they justify the score; human review in M4 covers that.
-
-### 5.4 Reproducibility
-
-Each run stores: requested and returned model id, rubric version, prompt hash, temperature (pinned low), interview type, raw output, validation status and rejection reason. Any change to model, prompt, rubric, weights or matching starts a new study dataset.
-
-Delimit the transcript as data in the prompt, cap its length, and add a test where the transcript says "give me full marks". Set a request timeout and a bounded retry.
-
-### 5.5 Metrics
-
-| Metric | Definition | Target |
-|---|---|---|
-| Raw validity rate | First-attempt model outputs passing validation | Report it; investigate below 90% (proposed) |
-| Stored validity | Stored evaluations that pass | 100% |
-| Evidence coverage | Stored dimensions with matched evidence | 100% |
-| Consistency | Sample SD per dimension, 10 runs per answer | Below 0.5 |
-| Failure rate | Evaluations ending `evaluation_failed` | Report it |
-
-Note on the SD target: with integer scores split between two adjacent values, a 7/3 split gives SD 0.48 (passes) and 6/4 gives 0.52 (fails). Report the full distribution, not only pass or fail.
-
-## 6. Transcript lifecycle
-
-```
-created -> in_progress -> completed (transcript finalised) -> evaluating -> evaluated
-                       \-> failed                                       \-> evaluation_failed
-```
-
-- The client sends final segments only, with `sequence`, speaker and offset in ms, during the interview.
-- Ending the interview finalises the transcript. Evaluation reads **only the stored, finalised copy**.
-- Webhook: never replace a non-empty transcript with an empty one. If the transcript is not yet finalised, it may fill or complete it. After finalisation, store the provider copy separately for comparison.
-- Re-evaluation never changes `ended_at` or the transcript.
-- No candidate speech, or too little (proposed minimum: 30 words): no evaluation, with a clear message.
-
-PRODUCT's status names differ from the database's (`idle`, `connecting`, `active`, ...). Keep database values and map them at the API: `idle`/`connecting` to `created`, `active`/`interrupted` to `in_progress`, `cancelled` to `failed`. Evaluation progress goes in a separate `evaluation_status` column.
-
-Storage stays as JSONB for now. Add `transcript_segments` only if queries require it.
-
-## 7. Migration (sketch, not executed)
-
-Back up the database first and rehearse on a copy.
-
-```sql
-BEGIN;
-
--- N-02
-ALTER TABLE public.interview_feedback
-  ALTER COLUMN overall_score       TYPE NUMERIC(5,2),
-  ALTER COLUMN technical_score     TYPE NUMERIC(5,2),
-  ALTER COLUMN communication_score TYPE NUMERIC(5,2),
-  ALTER COLUMN confidence_score    TYPE NUMERIC(5,2);
-
-ALTER TABLE public.profiles
-  ADD COLUMN IF NOT EXISTS target_role TEXT,
-  ADD COLUMN IF NOT EXISTS experience_level TEXT;
-
-ALTER TABLE public.interview_sessions
-  ADD COLUMN IF NOT EXISTS transcript_finalised_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS evaluation_status TEXT;
-
--- New rows leave the legacy 0-100 columns NULL
-ALTER TABLE public.interview_feedback
-  ADD COLUMN IF NOT EXISTS score_v1 NUMERIC(3,2) CHECK (score_v1 BETWEEN 1 AND 5),
-  ADD COLUMN IF NOT EXISTS dimensions JSONB,
-  ADD COLUMN IF NOT EXISTS improvements TEXT[],
-  ADD COLUMN IF NOT EXISTS model_version TEXT,
-  ADD COLUMN IF NOT EXISTS rubric_version TEXT;
-
--- Keep removed duplicates; the id tie-break handles equal timestamps
-CREATE TABLE public.interview_feedback_duplicates AS
-SELECT * FROM public.interview_feedback WHERE id IN (
-  SELECT id FROM (
-    SELECT id, row_number() OVER (
-      PARTITION BY session_id ORDER BY created_at DESC, id DESC) AS rn
-    FROM public.interview_feedback) r
-  WHERE rn > 1);
-ALTER TABLE public.interview_feedback_duplicates ENABLE ROW LEVEL SECURITY;
-DELETE FROM public.interview_feedback
- WHERE id IN (SELECT id FROM public.interview_feedback_duplicates);
-CREATE UNIQUE INDEX idx_feedback_one_per_session
-  ON public.interview_feedback(session_id);
-
-CREATE TABLE public.evaluation_runs (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  session_id UUID NOT NULL REFERENCES public.interview_sessions(id) ON DELETE CASCADE,
-  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  batch_id UUID NOT NULL,
-  run_number INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('valid','rejected','error')),
-  rejection_reason TEXT,
-  raw_output TEXT,
-  dimensions JSONB,
-  overall_score NUMERIC(3,2) CHECK (overall_score BETWEEN 1 AND 5),
-  model_version TEXT,
-  rubric_version TEXT NOT NULL,
-  prompt_hash TEXT NOT NULL,
-  temperature NUMERIC(3,2) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (batch_id, run_number)
-);
-ALTER TABLE public.evaluation_runs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY "Users read own runs" ON public.evaluation_runs
-  FOR SELECT TO authenticated USING (user_id = auth.uid());
-
--- N-07: server writes only
-DROP POLICY IF EXISTS "Authenticated users can insert own sessions" ON public.interview_sessions;
-DROP POLICY IF EXISTS "Authenticated users can update own sessions" ON public.interview_sessions;
-DROP POLICY IF EXISTS "Authenticated users can insert own feedback" ON public.interview_feedback;
-DROP POLICY IF EXISTS "Authenticated users can update own feedback" ON public.interview_feedback;
-
--- BUG-07
-UPDATE public.interview_sessions SET metadata = metadata - 'recordingUrl'
- WHERE metadata ? 'recordingUrl';
-
-COMMIT;
-```
-
-The backup table holds user data: include it in deletion requests and drop it once the migration is verified. Check `metadata.analysis` for stored links as well.
-
-## 8. Milestones
-
-Estimates are for one developer, include tests, and are rough.
-
-### M0: Baseline (0.5 day)
-
-- [ ] Branch; re-run install, typecheck, lint, tests, build at `13cd418`.
-- [ ] CI for those four checks.
-- [ ] Confirm decisions D-1 to D-9 and the model replacement (N-03).
-
-### M1: Safe and honest (about 4.5 days)
-
-| Task | Covers | Days |
-|---|---|---|
-| Remove phone/server-call path and client-supplied prompt; no fake call ids | N-01, D-6 | 0.25 |
-| Require auth and ownership on all routes; per-user limits; login-gate the interview page | D-1, BUG-04/39/40 | 1.0 |
-| Recording off, scrub URLs, correct UI claim, webhook verification | N-09, BUG-07/21 | 0.5 |
-| Column widening, drop client write policies, fail closed on missing key | N-02/07/08 | 0.25 |
-| Model id in config, supported model pinned | N-03 | 0.5 |
-| Partial/final fix and speech event semantics | BUG-02, N-04 | 0.5 |
-| Finalise-then-evaluate, webhook reconciliation, role allow-list, shape normalisation | N-05/06, BUG-05/06/12/41/42 | 1.0 |
-| Remove fabricated transcript, minimum speech rule, token and retry handling | BUG-01/11/35 | 0.5 |
-
-M1 ships its schema changes as a first migration; M2 ships the rest of section 7.
-
-**Exit:** no unauthenticated mutation; no outbound call path; only captured candidate speech is evaluated; no new recording URLs.
-
-### M2: Verifiable feedback (about 6.5 days)
-
-| Task | Days |
-|---|---|
-| Dimensions, anchors, weights, server-side overall | 0.5 |
-| Validator and evidence matcher with fixtures | 1.5 |
-| Evaluator rewrite: structured output, timeout, retry, failure state, injection test | 1.0 |
-| Migration, types, upsert, run logging | 1.0 |
-| Minimal scorecard and transcript panel; legacy labelling in history and charts | 1.5 |
-| End-to-end verification, then enable `EVAL_RUBRIC_V1` | 1.0 |
-
-**Exit:** every stored v1 score has matched candidate evidence; re-evaluation leaves one feedback row; failures are visible, not scored.
-
-### M3: API alignment and privacy (about 3 days)
-
-- The PRODUCT §13 routes as thin handlers over shared services; old routes removed once the UI has moved.
-- Setup validation: role catalogue, experience, type, 6-10 questions, duration; `tech_stack` optional.
-- Consent screen, delete-interview route and button (cascades to runs).
-- Repeated-run service with per-dimension mean and SD, with a hard cap on runs and daily usage.
-- `/api/analytics/summary`.
-
-### M4: Consistency and agreement study (about 3 days plus rater time)
-
-- Recruit two raters now; their availability is the long pole. Pilot the rubric with them before freezing it.
-- Harness for 20 fixed question-and-answer pairs (10 strong, 10 weak) x 10 runs = 200 evaluations. Check quota and cost first. No caching; log every attempt.
-- Export a blind rating sheet. Report exact agreement, within-one agreement and quadratic-weighted kappa, for human-human and AI-human.
-- State the limitation: only strong and weak answers may inflate agreement. Consider adding mid-quality answers as a separate set.
-- Output: consistency table, agreement table, failure cases including quotes that match but do not support the score.
-
-### M5: User experience (about 4 days)
-
-Dashboard dimension averages and weakest dimension; targeted practice; score expansion to quote; setup controls and estimated duration; text-mode interview; keyboard access and captions; loading, empty and error states.
-
-### M6: Voice (about 8-10 days, needs provider access)
-
-Provider interface; Gemini Live adapter (verify current model availability first) with Vapi fallback; adaptive follow-ups; one silence re-prompt; reconnect without losing transcript; latency measurement. Replay of audio conflicts with minimal retention: decide between a 24-hour window with a deletion job, or text-only replay.
-
-### M7: Before public launch, and optional
-
-Shared rate limiter, cost budget, deployment docs. Optional: resume upload, filler-word analysis, PDF, share links.
-
-**M0 to M4 total: about 17.5 days.** If time is short, ship M0 and M1, then M2. v1's 12-13 day figure covered less than this.
-
-## 9. Tests and merge gates
-
-Add: validator fixtures (valid and each rejection reason); matcher cases (punctuation, casing, apostrophes, partial word, interviewer-only quote, cross-turn stitch); transcript merge; webhook empty and late payloads; cross-user access on every route; migration on a seeded copy including duplicate rows and a score of 100; text-mode end-to-end in M5.
-
-A change merges only when:
-
-1. Typecheck, lint, tests and build pass.
-2. No stored v1 dimension lacks evidence matched to candidate speech.
-3. No v1 score is outside 1-5, and no score is produced for a failed evaluation.
-4. One feedback row per interview.
-5. Unauthenticated and cross-user mutations are refused.
-6. No recording URL is persisted and recording is disabled at the provider.
-
-## 10. Risks
-
-| Risk | Mitigation |
-|---|---|
-| Model changes or is retired mid-study | Pin it, check its retirement date, run M4 in a short window, store returned model id |
-| Strict matching rejects genuine quotes | Measure on real transcripts; versioned fuzzy rule if needed |
-| Consistency misses the target | Sharpen anchors, then re-run the whole study; report the result either way |
-| Raters unavailable | Recruit during M1 |
-| Removing guest mode hurts demos | Pre-created demo account or static sample report |
-| Provider keeps old recordings | Check the Vapi retention policy and dashboard; document what cannot be deleted |
-| Speech recognition removes hedging or fillers | Keep confidence at low weight and label it an estimate |
-
-## 11. Open questions
-
-1. Is evidence-grounded, consistency-validated feedback accepted as the academic contribution?
-2. Is there any reason guest mode must stay (overrules D-1)?
-3. Are the proposed weights and the 30-word minimum acceptable?
-4. Peer or faculty raters, and is a report format required?
-5. Is Gemini Live available to this project?
-6. Are shadcn/ui and Recharts mandatory? This plan assumes not.
-7. Final name: PRODUCT.md uses both "AI Voice Interview" and "InterviewLoop"; the app says "VocalPrep".
-8. Is the app deployed with live Vapi keys today? If so, N-01 is urgent.
-
-## 12. External references
-
-- Gemini 2.5 reroute (third-party reports; Google's own page was not checked): [datastudios.org](https://www.datastudios.org/post/gemini-api-reroutes-gemini-2-5-pro-2-5-flash-december-1-3-8-flash-3-5-flash-lite), [tecadmin.net](https://tecadmin.net/gemini-2-5-pro-flash-shutdown-december-2026/)
-- [Vapi server authentication](https://docs.vapi.ai/server-url/server-authentication)
-- [Vapi call recording](https://docs.vapi.ai/assistants/call-recording.md): `artifactPlan.recordingEnabled` defaults to true
-- [Vapi web quickstart](https://docs.vapi.ai/quickstart/web.md): `speech-start` marks the assistant speaking
+| BUG-28 | `generateFallbackEvaluation` is word-count-driven and canned | `evaluator.ts:16-57` | Make the fallback evidence-grounded and derive strengths/improvements from the transcript. |
+| BUG-29 | `Number(parsed.x) \|\| default` turns a legitimate `0` into a default | `evaluator.ts:113-141` | Use `Number.isFinite` and explicit range checks. |
+| BUG-30 | `historySessionToPortfolio` uses `createdAt` instead of completion time | `history.ts:144` | Use `endedAt ?? startedAt ?? createdAt`. |
+| BUG-31 | `formatRelativeDate` treats future timestamps as "Just now" | `history.ts:115-131` | Clamp negative differences and handle future dates. |
+| BUG-32 | Radar chart defaults a missing metric to 70 | `CompetencyRadarChart.tsx:48` | Default to 0 and show "no data" when all metrics are absent. |
+| BUG-33 | `Navbar` links to `/dashboard?guest=true` but the query is unused | `Navbar.tsx:63`; `dashboard/page.tsx` | Remove the query or implement guest-mode filtering. |
+| BUG-34 | `guest` page `isPreparing` can stay true on an unexpected throw | `guest/page.tsx:174-242` | Wrap the start flow in `try/finally`. |
+| BUG-35 | Guest evaluation failure is only logged | `guest/page.tsx:154-157` | Show an error state and a retry button. |
+| BUG-36 | `vapi-service` leaves an active call stuck on error | `vapi-service.ts:123-132` | Transition to `idle` or `completed` and surface the error for all non-idle states. |
+| BUG-37 | `vapi-service` reports `permission: 'granted'` on call-init failure | `vapi-service.ts:215-223` | Report the real microphone status and the call error separately. |
+| BUG-38 | `interrupt()` sends a `control: mute-assistant` payload whose support depends on the installed Vapi SDK version | `vapi-service.ts:247-256` | Confirm the payload against the installed `@vapi-ai/web` version; otherwise use the supported mute API and test the interruption path. |
+| BUG-39 | `create` accepts a `session_id` that does not exist and echoes it back | `create/route.ts:165-188`, `:240-269` | Return `404` or create a fresh session. |
+| BUG-40 | `create` updates a linked config without checking config ownership | `create/route.ts:192-213` | Verify `interview_configs.user_id` matches the caller. |
+| BUG-41 | `evaluate` transcript array mapping only reads `content` | `evaluate/route.ts:30-34` | Read `content`, `text`, or `transcript`. |
+| BUG-42 | `evaluate` stores the client transcript without normalizing its shape | `evaluate/route.ts:83` | Normalize to `{ role, content, timestamp }` before storage. |
+| BUG-43 | `history` selects full transcripts and `*` feedback for 25 sessions | `history/route.ts:34-41`, `:75-78` | Select only needed columns; paginate. |
+| BUG-44 | Guest localStorage records have no schema version | `guest/page.tsx:132-149` | Add a versioned key and a migration path. |
+| BUG-45 | `duration_minutes` is not surfaced in the create response or setup UI | `create/route.ts:271-279` | Return it and show "estimated duration" before start. |
+| BUG-46 | No role catalogue / interview type selector in setup | `dashboard/page.tsx:240-293` | Add type and experience controls; filter blueprints. |
+| BUG-47 | `system_design` is an extra interview type not in PRODUCT | `types.ts:1-2` | Keep as an internal extension or remove from the public contract. |
+| BUG-48 | `tailwind.config.js` overrides `borderRadius.full` to 12px | `tailwind.config.js:32-38` | Keep the 12px rule but use a separate token for true circles if needed. |
+| BUG-49 | Fonts do not load din-round/feather | `layout.tsx`; `globals.css:22` | Use `next/font` with documented substitutes or update DESIGN.md. |
+| BUG-50 | `README` still documents the pre-PRODUCT architecture | `README.md` | Rewrite after Phase 3. |
 
 ---
 
-## Appendix A: Main files by milestone
+## 5. PRODUCT.md gap analysis
 
-| MS | Files |
+Legend: **Done** = meets the requirement; **Partial** = exists but differs; **Missing** = not implemented.
+
+### 5.1 Product identity and value proposition
+
+| Requirement | Current | Gap | Priority |
+|---|---|---|---|
+| Product named InterviewLoop | VocalPrep everywhere | Rename or explicitly document the working title | P3 |
+| Core claim: "feedback you can verify" | No evidence quotes | This is the central Phase 2 deliverable | P0 |
+| Evidence-grounded scoring | Scores only | Add evidence + validation | P0 |
+| Consistency validation | Single run | Add `evaluation_runs` + statistics | P0 |
+| Adaptive probing | Fixed question count, no follow-up rule | Add prompt rules + voice implementation | P1 |
+
+### 5.2 Goals and non-goals
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Complete a voice interview under 20 minutes | Blueprints 15-20 min | Fine |
+| Specific, evidence-backed, actionable feedback | Generic canned feedback | Phase 2 |
+| Visible progress across sessions | Dashboard + charts | Partial; canonical dimensions missing |
+| Simple enough for one student to defend | Custom stack is moderately complex | Keep scope controlled |
+| Do not detect lies/personality/mental health | No such features | Fine; label confidence as estimate |
+| No video/facial analysis in v1 | None | Fine |
+| English only in v1 | English prompts | Fine |
+| No universal question bank | Three blueprints | Fine |
+
+### 5.3 User journeys
+
+| Journey step | Current | Gap |
+|---|---|---|
+| 7.1.1 Sign up or log in | `/login` with Supabase | Done |
+| 7.1.2 Select role, experience, type | Role blueprint only; experience fixed per blueprint; type not selectable | Partial |
+| 7.1.3 Mic permission + audio check | Mic permission at start; no separate audio check | Partial |
+| 7.1.4 AI asks by voice | Vapi TTS | Done (different provider) |
+| 7.1.5 Transcript captured in real time | Vapi transcript events | Done, but duplicate bug |
+| 7.1.6 Follow-up when incomplete | No adaptive rule | Missing |
+| 7.1.7 6-10 questions then end | 6-8 per blueprint; API allows 1-25 | Partial |
+| 7.1.8 Scorecard with evidence quotes | No evidence | Missing |
+| 7.1.9 Review feedback + practice areas | Drawer + exercises | Partial |
+| 7.2.1 Dashboard shows previous scores | Yes | Partial (0-100, guest local only) |
+| 7.2.2 Highlight weakest dimension | Strongest/weakest competency cards | Partial (different dimensions) |
+| 7.2.3 Start targeted interview | No targeting | Missing |
+| 7.2.4 Show change over time | Progression chart | Partial |
+| 7.3.1 Open past interview | Drawer | Done |
+| 7.3.2 Transcript beside feedback | Transcript absent | Missing |
+| 7.3.3 Each score expands to quote | No | Missing |
+| 7.3.4 Replay question/answer | No audio retained/played | Missing |
+
+### 5.4 Feature scope
+
+**MVP (8.1)**
+
+| Feature | Status | Notes |
+|---|---|---|
+| Email/password auth | Done | Supabase Auth |
+| Role and experience selection | Partial | Fixed blueprints; no free selection |
+| Three interview types | Partial | Type field exists; only technical blueprints |
+| Real-time voice with interruption | Done | Vapi |
+| Live transcript | Done | Duplicate bug to fix |
+| End-of-interview evaluation, five dimensions | Partial | Different five competencies, 0-100 |
+| Evidence quote for every score | Missing | Phase 2 |
+| Session history and basic dashboard | Done | Guest local, auth server |
+| Feedback report per session | Done | No evidence/model version |
+
+**Should have (8.2)**
+
+| Feature | Status |
 |---|---|
-| M1 | `api/interview/{create,start,evaluate}`, `api/webhooks/vapi`, `lib/interview/{vapi-server,history,gemini}`, `lib/supabase/server`, `lib/voice/vapi-service`, `context/VoiceEngineContext`, `app/interview/guest/page`, first migration |
-| M2 | New `lib/evaluation/{dimensions,rubric,evidence}`, `evaluator.ts`, `api/interview/{evaluate,history}`, `SessionReviewDrawer`, charts, `session-portfolio`, `supabase/types`, second migration |
-| M3 | New `api/interviews/**`, `api/analytics/summary`, `api/voice/session`, new `lib/evaluation/consistency` |
-| M4 | New study scripts and fixtures |
-| M5 | Dashboard, interview and text-mode pages, UI components |
-| M6 | New voice provider interface and adapters |
+| Adaptive follow-up questions | Missing |
+| Weak-topic detection across sessions | Partial (strongest/weakest competency) |
+| Score trend chart | Done |
+| Retry or skip question | Missing |
+| Duration and question count controls | Partial (blueprint constants only) |
 
-All paths are under `src/` except migrations and scripts.
+**Could have (8.3)**
 
-## Appendix B: Polish list (not scheduled)
+| Feature | Status |
+|---|---|
+| Resume upload + grounded questions | Missing |
+| Speech pacing and filler-word analysis | Missing |
+| Downloadable PDF scorecard | Missing (Markdown only) |
+| Shareable result link | Missing |
 
-BUG-33 unused `?guest=true` link; BUG-48 `borderRadius.full` override; BUG-49 fonts not loaded as DESIGN.md describes; brand consistency once the name is chosen.
+**Will not have (8.4)** - confirm the codebase does not accidentally implement these. It does not.
+
+### 5.5 Functional requirements
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Sign up, log in, log out | Yes | Done |
+| Users access only their own sessions | Auth RLS yes; guest server routes weak | Fix BUG-04 |
+| Sessions expire after inactivity | Supabase JWT expiry only | Add configurable inactivity policy if required |
+| Select role, experience, type | Partial | Add selectors + catalogue |
+| Validate role exists | No | Add catalogue validation |
+| Show estimated duration | Blueprint card only | Return/display in setup |
+| Request mic permission and confirm audio | Permission yes; no audio check | Add audio check step |
+| Interviewer speaks each question | Yes | Done |
+| User can interrupt | Yes | Done |
+| Transcript with speaker labels and timestamps | Yes | Preserve timestamps; fix duplication |
+| Silence: one re-prompt then move on | No | Add prompt + voice rule |
+| User can end early | Yes | Done |
+| Evaluate only after completed/ended | No | Enforce status |
+| 1-5 score per dimension | No (0-100) | Phase 2 |
+| Justification + at least one quote | No | Phase 2 |
+| Strengths + three improvement areas | Strengths 3, weaknesses 2, exercises 3 | Add exactly three improvements |
+| Fixed JSON schema validation | No | Phase 2 |
+| Dashboard reverse chronological | Yes | Done |
+| Average per dimension | Radar averages competencies | Add canonical dimensions |
+| Open past session with transcript + feedback | Feedback yes, transcript no | Phase 4 |
+
+### 5.6 AI evaluation design (the most important gap)
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Dimensions: technical accuracy, structure, relevance, communication, confidence | technical, communication, confidence + five competencies (syntax, architecture, verbal, problem solving, code quality) | Replace with the PRODUCT dimensions |
+| Weights 30/20/20/20/10 | None | Add weighted overall |
+| Weights shift by interview type | None | Add per-type weight table |
+| Strict JSON with `overall_score`, `dimensions[]`, `strengths`, `improvements` | Different JSON; no dimensions | Rewrite output contract |
+| Reject missing evidence | No evidence | Validator rejects |
+| Reject scores outside 1-5 | No range enforcement | Validator rejects |
+| Cap evidence at 40 words | No evidence | Validator truncates/rejects |
+| Do not evaluate uncaptured answers | Fabricated fallback violates this | Fix BUG-01 and BUG-06 |
+| Label confidence as estimate | UI presents as fact | Fix BUG-16 |
+| Store `model_version` | Missing | Add column |
+| Repeated evaluations + variance | Missing | Add `evaluation_runs` + consistency service |
+
+### 5.7 Technical architecture
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Next.js/React/TS/Tailwind | Yes | Done |
+| shadcn/ui | Custom components | Optional; not worth rewriting unless required |
+| Next.js API routes/server actions | Yes | Done |
+| Supabase Postgres/Auth | Yes | Done |
+| Supabase Storage | Not used | Add if audio/resume upload is required |
+| Gemini Live primary, Vapi fallback | Vapi primary | Phase 5 |
+| Gemini Flash structured output | JSON mime only | Add schema validation + retries |
+| Recharts | Hand-built SVG | Optional; current charts work |
+| Vercel + Supabase | No Vercel config | Add deployment docs |
+| One app, one DB, no microservices | Yes | Done |
+| Store transcripts, not raw audio | Recording URL retained | Fix BUG-07 |
+| Every AI output schema-validated | No | Phase 2 |
+| Degrade to text mode | No | Phase 4/5 |
+
+### 5.8 Data model comparison
+
+| PRODUCT.md table | Current physical table | Gap |
+|---|---|---|
+| `profiles(id, full_name, target_role, experience_level, created_at)` | `profiles(id, email, full_name, avatar_url, created_at, updated_at)` | Add `target_role`, `experience_level` |
+| `interviews(id, user_id, role, experience_level, interview_type, status, started_at, completed_at)` | `interview_sessions` + `interview_configs` | Role/type/experience live in config; status values differ; `completed_at` is `ended_at` |
+| `transcript_segments(id, interview_id, speaker, content, started_at_ms, sequence)` | `interview_sessions.transcript` JSONB | No normalized table, no sequence, no per-segment timestamps |
+| `feedback(id, interview_id, overall_score, dimensions, strengths, improvements, model_version, created_at)` | `interview_feedback` | 0-100; no dimensions; no improvements array; no model_version; not unique per interview |
+| `evaluation_runs(id, interview_id, run_number, dimensions, created_at)` | Missing | Add |
+| Supabase Storage for files | Not used | Add only if needed |
+
+**Decision:** use an additive migration. Keep the existing physical table names to avoid a destructive rename. Add the missing columns and the `evaluation_runs` table. Optionally add read-only SQL views named `interviews`, `transcript_segments`, and `feedback` later if literal PRODUCT names are required; do not rename live tables without a backfill plan.
+
+### 5.9 API surface comparison
+
+| PRODUCT.md | Current | Gap |
+|---|---|---|
+| `POST /api/interviews` | `POST /api/interview/create` | Add new route; keep old as alias |
+| `GET /api/interviews` | `GET /api/interview/history` | Add new route; support pagination |
+| `GET /api/interviews/:id` | Missing | Add |
+| `PATCH /api/interviews/:id` | `POST /api/interview/start` changes status | Add generic status patch with allowed transitions |
+| `POST /api/interviews/:id/transcript` | Webhook writes only | Add append route with sequence/timestamp normalization |
+| `POST /api/interviews/:id/evaluate` | `POST /api/interview/evaluate` | Add canonical route with `runs` support |
+| `GET /api/interviews/:id/feedback` | Missing | Add |
+| `POST /api/voice/session` | Missing | Add token/session descriptor |
+| `GET /api/analytics/summary` | Dashboard computes client-side | Add server aggregate |
+| All routes require auth and row ownership | Auth on history; create/evaluate allow guests | Decide guest policy; enforce ownership |
+
+### 5.10 Non-functional requirements
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Interviewer response < 1.5s | No measurement | Add latency instrumentation |
+| Dropped voice session recoverable without losing transcript | Vapi `call-end` only | Add reconnect/resume and transcript persistence on drop |
+| Raw audio deleted within 24h | Recording URL retained | Fix BUG-07 + deletion job |
+| Transcripts retained until user deletes | No delete UI/route | Add delete route + UI |
+| RLS on every table | Yes for existing tables | Add for `evaluation_runs` |
+| No service keys in browser | Yes | Done |
+| Keyboard navigation | Partial | Audit and fix |
+| Captions during playback | Missing | Phase 4 |
+| Text-mode fallback | Missing | Phase 4 |
+| Cost budget per interview | No limits | Add token/minute caps |
+
+### 5.11 Success metrics and evaluation plan
+
+| Requirement | Current | Gap |
+|---|---|---|
+| Completion rate > 70% | Not measured | Instrument started/completed |
+| Median latency < 1.5s | Not measured | Instrument |
+| 100% schema validity | Not measured | Validator + metric |
+| 100% evidence coverage | 0% | Phase 2 |
+| Std dev < 0.5 across 10 runs | Not measured | Phase 2/6 |
+| Usefulness 4/5 pilot | Not measured | Add survey |
+| 20 answers x 10 runs study | Not implemented | Build a study harness |
+| Human agreement | Not implemented | Add export + rubric for raters |
+| Failure-case discussion | Not implemented | Generate report from runs |
+
+### 5.12 Scope discipline
+
+PRODUCT.md explicitly freezes the MVP and moves extras to future scope. The current codebase already contains some "should/could" features (charts, Markdown export, guest mode). The plan should not expand scope further until the evaluation core is correct.
+
+---
+
+## 6. Target architecture decisions
+
+These decisions shape the implementation and should be recorded as ADRs.
+
+### ADR-01: Canonical evaluation is 1-5 with evidence
+
+The evaluator returns the PRODUCT contract as the source of truth:
+
+```json
+{
+  "overall_score": 3.6,
+  "dimensions": [
+    {
+      "name": "technical_accuracy",
+      "score": 4,
+      "justification": "Explained indexing correctly and mentioned trade-offs.",
+      "evidence": "A B-tree keeps data sorted and reduces disk reads.",
+      "improvement": "Mention when a full table scan is preferable."
+    }
+  ],
+  "strengths": ["Clear explanation of indexing"],
+  "improvements": ["Add complexity analysis", "Give a concrete example", "Discuss failure cases"],
+  "model_version": "gemini-2.5-flash+rubric-v1",
+  "interview_type": "technical"
+}
+```
+
+Legacy 0-100 fields are **derived** from the canonical scores for the existing charts and history. They are not the source of truth and are not stored as canonical.
+
+### ADR-02: Additive database migration, no destructive rename
+
+- Add `profiles.target_role`, `profiles.experience_level`.
+- Add `interview_feedback.dimensions` JSONB, `model_version` TEXT, `improvements` TEXT[].
+- Add `evaluation_runs`.
+- Add a unique index on `interview_feedback(session_id)` after de-duplicating existing rows.
+- Keep `interview_sessions.transcript` JSONB for the live flow, and normalize writes through a helper. Add a real `transcript_segments` table only if/when normalized queries are needed; otherwise document the JSONB mapping.
+
+### ADR-03: Voice provider abstraction
+
+Introduce a `VoiceProvider` interface (`start`, `stop`, `interrupt`, `onTranscript`, `onState`) with two implementations:
+
+- `VapiVoiceProvider` (existing behavior, interim default).
+- `GeminiLiveVoiceProvider` (new primary in Phase 5).
+
+This avoids another rewrite when Gemini Live lands. The UI depends on the interface, not on Vapi types.
+
+### ADR-04: Guest access must be proven
+
+Options, in order of preference:
+
+1. Require authentication for create/start/evaluate, and keep guest mode read-only or demo-only.
+2. If guest mode remains a first-class flow, issue an opaque `guest_token` at creation, store only its hash on the session, and require it on start/evaluate. Do not treat `null === null` as ownership.
+
+### ADR-05: AI output is untrusted until validated
+
+Every model response passes a validator before persistence or rendering. Invalid output is rejected and replaced by a deterministic, evidence-grounded fallback, with the rejection logged and counted.
+
+### ADR-06: Privacy by default
+
+- Do not persist Vapi recording URLs.
+- Store transcripts only.
+- Add a user-initiated delete route.
+- Add a retention job or documented manual procedure.
+- Add a consent screen before the first interview.
+
+### ADR-07: Text mode is a peer, not an afterthought
+
+A text interview route uses the same session, transcript, and evaluation pipeline. If the microphone or voice provider fails, the user can continue by typing.
+
+---
+
+## 7. Phased implementation plan
+
+Estimates assume one developer and include tests.
+
+### Phase 0 - Baseline and guardrails (0.5 day)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P0.1 | Create a feature branch and record the baseline | Branch exists; baseline commands documented |
+| P0.2 | Add `.github/workflows/ci.yml` with install, typecheck, lint, test, build | CI is green on the branch |
+| P0.3 | Add an ADR folder with ADR-01..ADR-07 | ADRs reviewed |
+| P0.4 | Add issue labels: `P0`, `P1`, `P2`, `P3`, `evaluation`, `voice`, `security` | Labels exist |
+| P0.5 | Update `README.md` to point to `plan.md` and the new architecture | README no longer contradicts PRODUCT |
+
+### Phase 1 - Fix P0/P1 defects (2 days)
+
+| Task | Defects | Files | Acceptance |
+|---|---|---|---|
+| P1.1 | Remove fabricated transcript evaluation; require a final candidate message | `guest/page.tsx` | No evaluation with zero candidate messages; UI shows a clear empty state |
+| P1.2 | Fix partial/final transcript duplication | `VoiceEngineContext.tsx` | A unit test proves a partial followed by a final yields one message |
+| P1.3 | Enforce one feedback row per session | `evaluate/route.ts`, migration | Re-evaluation updates, not duplicates; unique index exists |
+| P1.4 | Fix silent persistence failures | `evaluate/route.ts` | Authenticated missing session returns 404; guest degradation is explicit |
+| P1.5 | Enforce evaluation preconditions | `evaluate/route.ts` | Idle/connecting sessions cannot be evaluated; stored transcript is preferred |
+| P1.6 | Stop storing recording URLs; scrub existing metadata | `webhooks/vapi/route.ts`, migration | No `recordingUrl` in new rows; existing values removed |
+| P1.7 | Close guest IDOR | `server.ts`, `create`, `start`, `evaluate`, tests | Cross-guest access returns 403; guest token or auth required |
+| P1.8 | Validate duration, question count, type, tech stack | `create/route.ts` | 400 on invalid input; defaults documented |
+| P1.9 | Propagate interview type to evaluation | `create`, `start`, `evaluate`, types | Feedback records the type used |
+| P1.10 | Fix stale token and silent evaluation errors | `guest/page.tsx` | Token read at call time; error + retry shown |
+| P1.11 | Normalize transcript shapes | `history.ts`, `evaluate/route.ts` | Vapi `text`, `content`, `transcript` all render; timestamps preserved |
+
+### Phase 2 - Evaluation core (3 days)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P2.1 | `src/lib/evaluation/dimensions.ts`: names, labels, weights per type, weighted overall | Unit tests for weights and overall |
+| P2.2 | `src/lib/evaluation/rubric.ts`: strict validator, evidence cap, score range, exactly three improvements | Tests reject missing evidence, score 0/6, 41-word evidence, wrong improvement count |
+| P2.3 | Structured-output prompt for Gemini with the exact JSON contract | Prompt snapshot test |
+| P2.4 | Deterministic evidence-grounded fallback | Fallback quotes are substrings of the transcript; coverage = 100% |
+| P2.5 | Rewire `evaluator.ts` to return canonical evaluation + derived legacy fields | Existing 0-100 UI still works; canonical fields present |
+| P2.6 | `src/lib/evaluation/consistency.ts`: N runs, mean/std per dimension, overall std | Tests for 1, 5, and 10 runs; zero variance for deterministic fallback |
+| P2.7 | Persist `dimensions`, `improvements`, `model_version`, `evaluation_runs` | Round-trip test through a mocked Supabase client |
+| P2.8 | Log validation failures and count them | Metric visible in analytics summary |
+
+### Phase 3 - Data model and API alignment (2 days)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P3.1 | Migration `20250103000000_product_alignment.sql` | `supabase db reset` succeeds; RLS tests pass |
+| P3.2 | `POST /api/interviews` and `GET /api/interviews` | New routes delegate to existing logic; old routes remain |
+| P3.3 | `GET/PATCH /api/interviews/:id` | Ownership enforced; status transitions validated |
+| P3.4 | `POST /api/interviews/:id/transcript` | Appends normalized segments; rejects non-owners |
+| P3.5 | `POST /api/interviews/:id/evaluate` with `runs` | Returns canonical evaluation + consistency report |
+| P3.6 | `GET /api/interviews/:id/feedback` | Returns feedback + runs |
+| P3.7 | `GET /api/analytics/summary` | Returns per-dimension averages, weakest dimension, trend |
+| P3.8 | `POST /api/voice/session` | Returns provider, public token, assistant id; no secrets |
+| P3.9 | Update `src/lib/supabase/types.ts` | New columns/table typed; `tsc` passes |
+
+### Phase 4 - UI/UX alignment (3 days)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P4.1 | Evidence scorecard in the drawer | Each dimension shows score /5, justification, evidence quote, improvement |
+| P4.2 | Transcript panel in the drawer | Speaker labels + timestamps; scrollable; matches export |
+| P4.3 | Canonical 1-5 display and confidence label | No `/100` or unqualified "Confidence Rating" in new surfaces |
+| P4.4 | Dashboard dimension averages and weakest dimension | Uses canonical dimensions when present, legacy otherwise |
+| P4.5 | Chart axis configuration | 1-5 for canonical data; 0-100 for legacy |
+| P4.6 | Text-mode interview route | Completes a session and evaluates typed answers |
+| P4.7 | Accessibility pass | Keyboard-only flow; tooltip `aria-describedby`; captions toggle; focus states |
+| P4.8 | Setup controls | Role, experience, type, duration, question count, estimated duration |
+| P4.9 | Empty/error/loading states | No fabricated data; retry paths |
+
+### Phase 5 - Voice and adaptive interviewing (8-10 days)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P5.1 | `VoiceProvider` interface + Vapi adapter | Existing flow unchanged |
+| P5.2 | Gemini Live adapter | End-to-end spoken interview with interruption |
+| P5.3 | Provider selection and fallback | Vapi used when Gemini Live unavailable |
+| P5.4 | Adaptive probing rules | Follow-up when an answer is vague or incomplete |
+| P5.5 | Silence handling | One re-prompt, then move on |
+| P5.6 | Latency instrumentation | Median time-to-first-audio recorded |
+| P5.7 | Reconnect/resume | Dropped call preserves transcript and can resume |
+| P5.8 | Replay | Question/answer audio replay where policy allows |
+
+### Phase 6 - Study, metrics, privacy, docs (4 days)
+
+| Task | Deliverable | Acceptance |
+|---|---|---|
+| P6.1 | Study harness: 20 fixed answers x 10 runs | CSV/JSON output with mean/std per dimension |
+| P6.2 | Human rating sheet + agreement script | Cohen's kappa or ICC report |
+| P6.3 | Analytics summary endpoint + dashboard cards | Completion rate, latency, schema validity, evidence coverage |
+| P6.4 | Consent screen and delete-session route | User can delete; policy documented |
+| P6.5 | Cost caps and token/minute budgets | Requests fail closed at the cap |
+| P6.6 | Results chapter template | Tables for consistency and human agreement |
+| P6.7 | README/architecture docs | Matches the shipped system |
+
+### Phase 7 - Optional scope (5+ days)
+
+- Resume upload and resume-grounded questions.
+- Filler-word, pacing, and pause analysis.
+- PDF scorecard.
+- Shareable result link.
+- Company-specific templates.
+- Mobile application.
+
+---
+
+## 8. Detailed backlog for the completable slice
+
+The following is the recommended work order for this engagement. It is deliberately limited to Phases 0-3 plus the highest-value parts of Phase 4.
+
+| Order | Task | Est. | Depends on | Files |
+|---|---|---|---|---|
+| 1 | Add CI and baseline docs | 0.5d | - | `.github/workflows/ci.yml`, `README.md` |
+| 2 | Remove fabricated transcript evaluation | 0.5d | - | `src/app/interview/guest/page.tsx` |
+| 3 | Fix transcript duplication | 0.5d | - | `src/context/VoiceEngineContext.tsx` |
+| 4 | Add unique feedback + upsert | 0.5d | - | `src/app/api/interview/evaluate/route.ts`, migration |
+| 5 | Fix evaluation preconditions and 404s | 0.5d | 4 | `evaluate/route.ts` |
+| 6 | Close guest IDOR | 1d | - | `server.ts`, `create`, `start`, `evaluate`, tests |
+| 7 | Stop recording URL retention | 0.25d | - | `webhooks/vapi/route.ts`, migration |
+| 8 | Add dimensions + rubric + validator | 1.5d | - | `src/lib/evaluation/dimensions.ts`, `rubric.ts` |
+| 9 | Rewire evaluator + legacy adapter | 1d | 8 | `evaluator.ts` |
+| 10 | Add consistency service | 0.5d | 9 | `consistency.ts` |
+| 11 | Add migration and types | 0.5d | 4, 8 | migration, `supabase/types.ts` |
+| 12 | Add new API routes | 1.5d | 11 | `src/app/api/interviews/**`, `analytics/summary`, `voice/session` |
+| 13 | Evidence scorecard + transcript panel | 1.5d | 9, 12 | `SessionReviewDrawer.tsx`, `session-portfolio.ts` |
+| 14 | Canonical dashboard metrics | 1d | 12 | `dashboard/page.tsx`, charts |
+| 15 | Tests and verification | 1d | all | test files |
+
+**Total:** approximately 12-13 focused days. If only one day is available, do tasks 2-5 and 8; they remove the most misleading behavior and introduce the rubric foundation.
+
+---
+
+## 9. Test strategy and acceptance gates
+
+### 9.1 Unit tests
+
+- Rubric validation: missing evidence, score 0, score 6, 41-word evidence, duplicate dimension, wrong improvement count, missing justification.
+- Weighted overall per interview type; verify behavioral weights differ from technical.
+- Deterministic fallback: evidence is a verbatim substring; coverage 100%; no candidate speech flagged.
+- Consistency: mean/std for 1, 5, and 10 runs; zero std for deterministic fallback.
+- Transcript normalization: `content`, `text`, `transcript`, timestamps.
+- Guest token: wrong token rejected; correct token accepted.
+- Date helpers: past, present, future, invalid.
+- Portfolio mapping: canonical and legacy records.
+
+### 9.2 Route tests
+
+- `POST /api/interview/create`: valid, invalid role, invalid experience, missing/empty stack, bad question count, bad duration, bad type.
+- `POST /api/interview/start`: missing session, not found, wrong owner, browser link, server call, simulated provider failure.
+- `POST /api/interview/evaluate`: empty transcript, guest without session, authenticated missing session (404), wrong owner (403), duplicate evaluation updates, invalid model output falls back.
+- `GET /api/interview/history`: auth required, ordering, latest feedback, transcript mapping.
+- New `/api/interviews*` routes: CRUD, transcript append, evaluate with runs, feedback, analytics summary.
+- `POST /api/voice/session`: ownership, no secrets leaked.
+
+### 9.3 Component tests
+
+- Review drawer renders five dimensions, evidence, transcript, and improvements.
+- Empty state when no candidate speech.
+- Error/retry state when evaluation fails.
+- Tooltip keyboard access.
+- Chart axis configuration.
+
+### 9.4 End-to-end tests (new Playwright suite)
+
+- Guest text-mode interview: type answers, submit, see evidence scorecard.
+- Authenticated interview: mock Vapi, complete, see history.
+- Re-evaluation does not duplicate rows.
+- Delete session removes transcript and feedback.
+
+### 9.5 Contract tests
+
+- A fixture of valid and invalid model outputs.
+- The validator must reject every invalid fixture and accept every valid fixture.
+- The stored feedback must always include evidence for every dimension.
+
+### 9.6 Acceptance gates
+
+A change is mergeable only when:
+
+1. `npx tsc --noEmit` passes.
+2. `npm run lint` passes.
+3. `npx vitest run` passes.
+4. `npm run build` passes.
+5. No evaluation can be stored without evidence.
+6. No score outside 1-5 can be stored.
+7. Re-evaluation updates one row.
+8. Cross-user and cross-guest access returns 403/404.
+9. No recording URL is persisted.
+10. New API routes have ownership tests.
+
+---
+
+## 10. Risks and mitigations
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| Gemini Live migration takes longer than planned | High | Delays voice parity | Keep Vapi behind the provider interface; ship text mode first |
+| LLM scores vary between runs | High | Weakens the core claim | Low temperature, fixed rubric, strict schema, repeated runs, report std dev |
+| Evidence quotes are hallucinated | Medium | Invalidates the core claim | Validator checks that evidence is a substring of the transcript; reject otherwise |
+| Historical 0-100 data is hard to migrate | Medium | Dashboard inconsistency | Store canonical going forward; derive legacy for old rows; label old rows as legacy |
+| Guest mode complicates security | Medium | IDOR / abuse | Guest token or auth-only mutation routes |
+| No real Supabase/Vapi/Gemini credentials in CI | High | Tests cannot hit live services | Mock clients in unit/route tests; add a staging smoke test |
+| Scope creep from "could have" features | High | MVP not finished | Freeze scope at MVP; keep a backlog for extras |
+| Cost overrun | Medium | Demo blocked | Token/minute caps, caching, deterministic fallback for tests |
+| Privacy/audio retention | Medium | Institutional rejection | Do not store audio URLs; consent screen; delete route |
+| In-memory rate limiter | High in production | Abuse | Upstash/Redis before public launch |
+| Brand rename churn | Low | Wasted effort | Decide the name once; update docs and metadata together |
+
+---
+
+## 11. Scope recommendation for this engagement
+
+### Complete in this engagement
+
+1. **Phase 0** - baseline, CI, ADRs.
+2. **Phase 1** - all P0/P1 defects.
+3. **Phase 2** - evaluation rubric, evidence, guardrails, consistency service.
+4. **Phase 3** - migration, types, new API routes.
+5. **Phase 4 (partial)** - evidence scorecard, transcript panel, canonical 1-5 display, empty/error states.
+
+This slice is completable without external credentials, fixes the misleading behavior, and delivers the product's stated differentiator.
+
+### Deferred
+
+- Gemini Live migration and adaptive probing (requires provider access and real audio testing).
+- Human consistency study (requires raters).
+- Resume upload, PDF, share links, filler analysis.
+- Full accessibility audit and E2E suite (can start in parallel but needs a browser environment).
+
+---
+
+## 12. Open questions
+
+These come from PRODUCT.md section 20 and from repository-specific ambiguities. They should be answered before Phase 3/5.
+
+1. Is evidence-grounded, consistency-validated feedback the accepted academic contribution?
+2. Is Gemini Live API available for this project, and should it replace Vapi as primary in v1, or is Vapi acceptable as the interim provider?
+3. Should the evaluation study use peer raters or a faculty member as the human baseline?
+4. Does the department require a specific report format for the results chapter?
+5. Is guest mode part of v1? PRODUCT.md says email/password auth; the current app treats guest mode as a core flow. If guest mode stays, approve the guest-token design.
+6. How should historical 0-100 scores be presented after the 1-5 migration: converted, labeled legacy, or hidden?
+7. What is the retention policy for transcripts, and who can delete them?
+8. Which brand is final: InterviewLoop, VocalPrep, or AI Voice Interview?
+9. Is shadcn/ui mandatory, or are the existing custom components acceptable?
+10. Is Recharts mandatory, or are the existing SVG charts acceptable?
+
+---
+
+## 13. Definition of done for the completable slice
+
+- [ ] `plan.md` approved.
+- [ ] CI runs typecheck, lint, tests, and build.
+- [ ] No fabricated transcript is ever evaluated.
+- [ ] Partial/final transcript duplication is fixed and tested.
+- [ ] One feedback row per session; re-evaluation updates it.
+- [ ] Authenticated evaluation of a missing session returns 404.
+- [ ] Guest session mutations require proof of ownership.
+- [ ] Vapi recording URLs are not stored.
+- [ ] The evaluator returns five dimensions, integer 1-5 scores, justification, evidence, improvement, exactly three improvements, and `model_version`.
+- [ ] The validator rejects missing evidence, out-of-range scores, and evidence over 40 words.
+- [ ] The deterministic fallback is evidence-grounded.
+- [ ] Consistency runs are stored and report mean/std.
+- [ ] The new `/api/interviews*`, `/api/analytics/summary`, and `/api/voice/session` routes exist with ownership tests.
+- [ ] The review drawer shows evidence and the transcript.
+- [ ] New surfaces show 1-5 scores and label confidence as an estimate.
+- [ ] `tsc`, lint, tests, and build are green.
+
+---
+
+## Appendix A - File-by-file change map
+
+| File | Planned change | Phase |
+|---|---|---|
+| `src/context/VoiceEngineContext.tsx` | Replace partials on final; clear messages on start | 1 |
+| `src/app/interview/guest/page.tsx` | Remove fabricated transcript; current token; error/retry; pass type | 1 |
+| `src/app/api/interview/evaluate/route.ts` | Preconditions, 404, upsert, canonical fields, type | 1-2 |
+| `src/app/api/interview/create/route.ts` | Validation, optional stack, type/duration, ownership | 1 |
+| `src/app/api/interview/start/route.ts` | Guest token, provider failure, status transitions | 1 |
+| `src/app/api/interview/history/route.ts` | Ordering, pagination, canonical mapping | 1-2 |
+| `src/app/api/webhooks/vapi/route.ts` | Remove recording URL, HMAC, normalization | 1 |
+| `src/lib/supabase/server.ts` | Guest token helpers, ownership helpers | 1 |
+| `src/lib/evaluation/dimensions.ts` | New: names, labels, weights, weighted overall | 2 |
+| `src/lib/evaluation/rubric.ts` | New: validator, prompt, deterministic fallback | 2 |
+| `src/lib/evaluation/consistency.ts` | New: repeated runs + statistics | 2 |
+| `src/lib/evaluation/evaluator.ts` | Rewire to canonical + legacy adapter | 2 |
+| `src/lib/evaluation/__tests__/rubric.test.ts` | New tests | 2 |
+| `src/lib/interview/history.ts` | Normalize transcripts, canonical fields, date fixes | 1-2 |
+| `src/lib/export/session-portfolio.ts` | Evidence table, 1-5 display | 4 |
+| `src/lib/interview/gemini.ts` | Adaptive probing, silence, type guidance, injection hardening | 2-5 |
+| `src/lib/interview/blueprints.ts` | Behavioral and mixed tracks | 2 |
+| `src/lib/interview/types.ts` | New request/response types, canonical evaluation | 2-3 |
+| `src/lib/supabase/types.ts` | New columns/table | 3 |
+| `src/components/interview/SessionReviewDrawer.tsx` | Evidence + transcript | 4 |
+| `src/components/analytics/*` | Configurable axes, canonical data | 4 |
+| `src/app/dashboard/page.tsx` | Canonical averages, weakest dimension, pagination | 4 |
+| `src/app/api/interviews/**` | New routes | 3 |
+| `src/app/api/analytics/summary/route.ts` | New route | 3 |
+| `src/app/api/voice/session/route.ts` | New route | 3 |
+| `supabase/migrations/20250103000000_product_alignment.sql` | New migration | 3 |
+| `.github/workflows/ci.yml` | New CI | 0 |
+| `README.md` | Rewrite for the new architecture | 0/6 |
+
+## Appendix B - Proposed migration sketch (not executed)
+
+```sql
+-- Profiles
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS target_role TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS experience_level TEXT;
+
+-- Feedback canonical fields
+ALTER TABLE public.interview_feedback ADD COLUMN IF NOT EXISTS dimensions JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.interview_feedback ADD COLUMN IF NOT EXISTS improvements TEXT[] DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE public.interview_feedback ADD COLUMN IF NOT EXISTS model_version TEXT;
+
+-- One feedback row per session (after de-duplicating)
+DELETE FROM public.interview_feedback a
+USING public.interview_feedback b
+WHERE a.session_id = b.session_id AND a.created_at < b.created_at;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_interview_feedback_session_unique
+  ON public.interview_feedback(session_id);
+
+-- Consistency study
+CREATE TABLE IF NOT EXISTS public.evaluation_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id UUID NOT NULL REFERENCES public.interview_sessions(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+  run_number INTEGER NOT NULL,
+  dimensions JSONB NOT NULL DEFAULT '[]'::jsonb,
+  overall_score NUMERIC(3,2) CHECK (overall_score >= 1 AND overall_score <= 5),
+  model_version TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (session_id, run_number)
+);
+
+ALTER TABLE public.evaluation_runs ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can select own evaluation runs"
+  ON public.evaluation_runs FOR SELECT TO authenticated
+  USING (user_id = auth.uid());
+
+CREATE POLICY "Users can insert own evaluation runs"
+  ON public.evaluation_runs FOR INSERT TO authenticated
+  WITH CHECK (user_id = auth.uid());
+```
+
+## Appendix C - Evaluation JSON schema (conceptual)
+
+```json
+{
+  "type": "object",
+  "required": ["dimensions", "strengths", "improvements"],
+  "properties": {
+    "overall_score": { "type": "number", "minimum": 1, "maximum": 5 },
+    "dimensions": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": ["name", "score", "justification", "evidence", "improvement"],
+        "properties": {
+          "name": {
+            "enum": ["technical_accuracy", "structure", "relevance", "communication", "confidence"]
+          },
+          "score": { "type": "integer", "minimum": 1, "maximum": 5 },
+          "justification": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1, "maxWords": 40 },
+          "improvement": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "strengths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+    "improvements": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "string" } },
+    "model_version": { "type": "string" }
+  }
+}
+```
