@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
 import type { VapiEndOfCallReportPayload, VapiTranscriptSegment } from '@/lib/interview/types';
+import type { Json } from '@/lib/supabase/types';
 
-export const runtime = 'edge';
+export const runtime = 'nodejs';
+
+interface NormalizedSegment {
+  role: 'assistant' | 'user';
+  content: string;
+  timestamp?: number | string;
+}
 
 function getExpectedWebhookSecret(): string | undefined {
   return (
@@ -12,13 +20,33 @@ function getExpectedWebhookSecret(): string | undefined {
   );
 }
 
-function isValidWebhookSecret(req: NextRequest, expectedSecret: string): boolean {
-  const vapiSecretHeader =
-    req.headers.get('x-vapi-secret') ||
-    req.headers.get('x-vapi-signature') ||
-    req.headers.get('authorization')?.replace('Bearer ', '');
+function constantTimeEqual(left: string, right: string): boolean {
+  const leftBuffer = Buffer.from(left);
+  const rightBuffer = Buffer.from(right);
+  if (leftBuffer.length !== rightBuffer.length || leftBuffer.length === 0) return false;
+  return timingSafeEqual(leftBuffer, rightBuffer);
+}
 
-  return vapiSecretHeader === expectedSecret;
+function verifySignature(rawBody: string, secret: string, signature: string): boolean {
+  const provided = signature.replace(/^sha256=/i, '').trim();
+  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
+  return constantTimeEqual(provided.toLowerCase(), expected.toLowerCase());
+}
+
+function normalizeSegment(segment: VapiTranscriptSegment): NormalizedSegment | null {
+  const contentCandidate = segment.text ?? segment.transcript ?? (segment as { content?: unknown }).content;
+  if (typeof contentCandidate !== 'string' || !contentCandidate.trim()) return null;
+  const timestampCandidate =
+    segment.timestamp ??
+    (segment as { started_at_ms?: unknown }).started_at_ms ??
+    segment.start;
+  return {
+    role: segment.role === 'assistant' || segment.role === 'bot' ? 'assistant' : 'user',
+    content: contentCandidate.trim(),
+    ...(typeof timestampCandidate === 'number' || typeof timestampCandidate === 'string'
+      ? { timestamp: timestampCandidate }
+      : {}),
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -31,7 +59,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!isValidWebhookSecret(req, expectedSecret)) {
+    const rawBody = await req.text();
+    const sharedSecret =
+      req.headers.get('x-vapi-secret') ||
+      req.headers.get('authorization')?.replace('Bearer ', '') ||
+      '';
+    const signature = req.headers.get('x-vapi-signature') || '';
+
+    const authorized = signature
+      ? verifySignature(rawBody, expectedSecret, signature)
+      : sharedSecret
+        ? constantTimeEqual(sharedSecret, expectedSecret)
+        : false;
+
+    if (!authorized) {
       return NextResponse.json(
         { error: 'Unauthorized: Invalid or missing webhook credentials.' },
         { status: 401 }
@@ -40,8 +81,8 @@ export async function POST(req: NextRequest) {
 
     let payload: VapiEndOfCallReportPayload;
     try {
-      payload = (await req.json()) as VapiEndOfCallReportPayload;
-    } catch (parseErr) {
+      payload = JSON.parse(rawBody) as VapiEndOfCallReportPayload;
+    } catch {
       return NextResponse.json(
         { error: 'Bad Request: Malformed JSON payload.' },
         { status: 400 }
@@ -66,7 +107,7 @@ export async function POST(req: NextRequest) {
     }
 
     const callData = message.call || payload.call;
-    const vapiCallId = callData?.id || (message as any).callId || (payload as any).callId;
+    const vapiCallId = callData?.id || (message as { callId?: string }).callId || (payload as { callId?: string }).callId;
 
     if (!vapiCallId || typeof vapiCallId !== 'string') {
       return NextResponse.json(
@@ -76,36 +117,34 @@ export async function POST(req: NextRequest) {
     }
 
     const artifact = message.artifact || payload.artifact;
-    let transcriptSegments: VapiTranscriptSegment[] = [];
+    let rawSegments: VapiTranscriptSegment[] = [];
 
     if (artifact && Array.isArray(artifact.transcriptSegments)) {
-      transcriptSegments = artifact.transcriptSegments;
+      rawSegments = artifact.transcriptSegments;
     } else if (artifact && Array.isArray(artifact.messages)) {
-      transcriptSegments = artifact.messages.map((m) => ({
-        role: m.role || 'unknown',
-        text: m.message || m.content || '',
-        transcript: m.message || m.content || '',
-        timestamp: m.time || Date.now(),
+      rawSegments = artifact.messages.map((item) => ({
+        role: item.role || 'unknown',
+        text: item.message || item.content || '',
+        timestamp: item.time || Date.now(),
       }));
     } else if (artifact?.transcript && typeof artifact.transcript === 'string') {
-      transcriptSegments = [
-        {
-          role: 'transcript',
-          text: artifact.transcript,
-          transcript: artifact.transcript,
-          timestamp: Date.now(),
-        },
-      ];
+      rawSegments = [{ role: 'transcript', text: artifact.transcript, timestamp: Date.now() }];
     }
+
+    const transcriptSegments = rawSegments
+      .map(normalizeSegment)
+      .filter((segment): segment is NormalizedSegment => segment !== null);
 
     const rawStartedAt = callData?.startedAt;
     const rawEndedAt = callData?.endedAt;
-    const startedAt = typeof rawStartedAt === 'string' || typeof rawStartedAt === 'number'
-      ? new Date(rawStartedAt).toISOString()
-      : null;
-    const endedAt = typeof rawEndedAt === 'string' || typeof rawEndedAt === 'number'
-      ? new Date(rawEndedAt).toISOString()
-      : new Date().toISOString();
+    const startedAt =
+      typeof rawStartedAt === 'string' || typeof rawStartedAt === 'number'
+        ? new Date(rawStartedAt).toISOString()
+        : null;
+    const endedAt =
+      typeof rawEndedAt === 'string' || typeof rawEndedAt === 'number'
+        ? new Date(rawEndedAt).toISOString()
+        : new Date().toISOString();
     let durationSeconds = 0;
 
     if (startedAt && endedAt) {
@@ -144,40 +183,31 @@ export async function POST(req: NextRequest) {
 
     const existingMetadata =
       session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata)
-        ? (session.metadata as Record<string, unknown>)
+        ? { ...(session.metadata as Record<string, unknown>) }
         : {};
+    delete existingMetadata.recordingUrl;
+    delete existingMetadata.stereoRecordingUrl;
 
     const updatedMetadata = {
       ...existingMetadata,
-      endedReason: message.endedReason || (payload as any).endedReason || 'completed',
-      analysis: message.analysis || (payload as any).analysis || null,
-      recordingUrl: artifact?.recordingUrl || null,
+      endedReason: message.endedReason || (payload as { endedReason?: string }).endedReason || 'completed',
+      analysis: message.analysis || (payload as { analysis?: unknown }).analysis || null,
       vapiCost: callData?.cost || null,
       webhookProcessedAt: new Date().toISOString(),
     };
 
-    const updatePayload: {
-      session_status: 'completed';
-      transcript: any;
-      metadata: any;
-      ended_at: string;
-      updated_at: string;
-      started_at?: string;
-      duration_seconds?: number;
-    } = {
-      session_status: 'completed',
-      transcript: transcriptSegments,
-      metadata: updatedMetadata,
-      ended_at: endedAt,
-      updated_at: new Date().toISOString(),
-      ...(startedAt ? { started_at: startedAt } : {}),
-      ...(durationSeconds > 0 ? { duration_seconds: durationSeconds } : {}),
-    };
-
-    const { error: updateError } = await (supabase
+    const { error: updateError } = await supabase
       .from('interview_sessions')
-      .update(updatePayload)
-      .eq('id', session.id) as any);
+      .update({
+        session_status: 'completed',
+        transcript: transcriptSegments as unknown as Json,
+        metadata: updatedMetadata as unknown as Json,
+        ended_at: endedAt,
+        updated_at: new Date().toISOString(),
+        ...(startedAt ? { started_at: startedAt } : {}),
+        ...(durationSeconds > 0 ? { duration_seconds: durationSeconds } : {}),
+      })
+      .eq('id', session.id);
 
     if (updateError) {
       console.error('[VapiWebhook] Failed to atomically update session record:', updateError);
@@ -197,10 +227,10 @@ export async function POST(req: NextRequest) {
       },
       { status: 200 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[VapiWebhook] Uncaught error handling webhook:', error);
     return NextResponse.json(
-      { error: error.message || 'Internal server error processing webhook.' },
+      { error: error instanceof Error ? error.message : 'Internal server error processing webhook.' },
       { status: 500 }
     );
   }

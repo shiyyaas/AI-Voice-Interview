@@ -39,6 +39,8 @@ export interface Database {
           email: string | null;
           full_name: string | null;
           avatar_url: string | null;
+          target_role: string | null;
+          experience_level: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -47,6 +49,8 @@ export interface Database {
           email?: string | null;
           full_name?: string | null;
           avatar_url?: string | null;
+          target_role?: string | null;
+          experience_level?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -55,6 +59,8 @@ export interface Database {
           email?: string | null;
           full_name?: string | null;
           avatar_url?: string | null;
+          target_role?: string | null;
+          experience_level?: string | null;
           updated_at?: string;
         };
         Relationships: [];
@@ -113,6 +119,7 @@ export interface Database {
           config_id: string | null;
           session_status: SessionStatus;
           vapi_call_id: string | null;
+          guest_token_hash: string | null;
           started_at: string | null;
           ended_at: string | null;
           duration_seconds: number;
@@ -127,6 +134,7 @@ export interface Database {
           config_id?: string | null;
           session_status?: SessionStatus;
           vapi_call_id?: string | null;
+          guest_token_hash?: string | null;
           started_at?: string | null;
           ended_at?: string | null;
           duration_seconds?: number;
@@ -141,6 +149,7 @@ export interface Database {
           config_id?: string | null;
           session_status?: SessionStatus;
           vapi_call_id?: string | null;
+          guest_token_hash?: string | null;
           started_at?: string | null;
           ended_at?: string | null;
           duration_seconds?: number;
@@ -163,6 +172,10 @@ export interface Database {
           weaknesses: string[];
           key_takeaways: string | null;
           detailed_critique: Json;
+          dimensions: Json;
+          improvements: string[];
+          model_version: string | null;
+          interview_type: string | null;
           created_at: string;
         };
         Insert: {
@@ -177,6 +190,10 @@ export interface Database {
           weaknesses?: string[];
           key_takeaways?: string | null;
           detailed_critique?: Json;
+          dimensions?: Json;
+          improvements?: string[];
+          model_version?: string | null;
+          interview_type?: string | null;
           created_at?: string;
         };
         Update: {
@@ -191,6 +208,42 @@ export interface Database {
           weaknesses?: string[];
           key_takeaways?: string | null;
           detailed_critique?: Json;
+          dimensions?: Json;
+          improvements?: string[];
+          model_version?: string | null;
+          interview_type?: string | null;
+        };
+        Relationships: [];
+      };
+      evaluation_runs: {
+        Row: {
+          id: string;
+          session_id: string;
+          user_id: string | null;
+          run_number: number;
+          dimensions: Json;
+          overall_score: number | null;
+          model_version: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          session_id: string;
+          user_id?: string | null;
+          run_number: number;
+          dimensions?: Json;
+          overall_score?: number | null;
+          model_version?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          session_id?: string;
+          user_id?: string | null;
+          run_number?: number;
+          dimensions?: Json;
+          overall_score?: number | null;
+          model_version?: string | null;
         };
         Relationships: [];
       };

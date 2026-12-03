@@ -60,7 +60,7 @@ export function Navbar({ isGuest = true }: NavbarProps) {
           <div className="flex items-center space-x-2">
             {isGuest && (
               <Link
-                href="/dashboard?guest=true"
+                href="/dashboard"
                 className="hidden sm:inline-flex items-center px-4 py-2 text-xs md:text-sm font-bold rounded-[12px] text-[#1cb0f6] border-2 border-[#1cb0f6] hover:bg-[#f0f9ff] tracking-[0.053em] uppercase"
               >
                 Guest Hub

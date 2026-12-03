@@ -58,7 +58,10 @@ export class VapiVoiceService {
       return this.vapi;
     }
 
-    const apiKey = this.config.apiKey || process.env.NEXT_PUBLIC_VAPI_PUBLIC_KEY || 'demo-public-key';
+    const apiKey = this.config.apiKey || process.env.NEXT_PUBLIC_VAPI_PUBLIC_KEY;
+    if (!apiKey || apiKey.includes('demo') || apiKey.includes('placeholder')) {
+      throw new Error('Vapi public key is not configured. Continue in text mode at /interview/text.');
+    }
     const vapi = new Vapi(apiKey);
 
     // Call start
@@ -125,9 +128,11 @@ export class VapiVoiceService {
       console.error('[VoiceEngine] Vapi error encountered:', errorObj);
       this.callbacks.onError?.(errorObj);
 
-      // If in connecting or active state and error occurs, stop gracefully
+      // Never leave an errored call in an active-looking state.
       if (this.state === 'connecting') {
         this.setState('idle');
+      } else if (this.state === 'active' || this.state === 'interrupted') {
+        this.setState('completed');
       }
     });
 
@@ -141,7 +146,7 @@ export class VapiVoiceService {
   public async start(options?: {
     assistantId?: string;
     assistantOverrides?: Record<string, unknown>;
-  }): Promise<{ success: boolean; microphoneStatus: MicrophoneStatus }> {
+  }): Promise<{ success: boolean; microphoneStatus: MicrophoneStatus; error?: string }> {
     this.setState('connecting');
 
     // Step 1: Pre-flight native microphone hardware access
@@ -214,12 +219,8 @@ export class VapiVoiceService {
 
       return {
         success: false,
-        microphoneStatus: {
-          permission: 'granted',
-          hasHardware: true,
-          errorMessage: error.message || 'Call initialization failed.',
-          activeDeviceId: null,
-        },
+        microphoneStatus: micResult.status,
+        error: error.message || 'Call initialization failed.',
       };
     }
   }

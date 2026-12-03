@@ -20,10 +20,24 @@ describe('Evaluator Engine', () => {
     expect(result.competency_scores.verbalCommunication).toBeGreaterThanOrEqual(0);
   });
 
-  it('safely handles empty transcripts in evaluateInterviewTranscript', async () => {
+  it('refuses to evaluate a transcript with no candidate speech', async () => {
     const result = await evaluateInterviewTranscript('', 'Frontend Engineer');
-    expect(result.overall_score).toBeDefined();
-    expect(result.strengths).toBeInstanceOf(Array);
-    expect(result.weaknesses).toBeInstanceOf(Array);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe('no_candidate_speech');
+  });
+
+  it('derives canonical dimensions and evidence from the fallback', async () => {
+    const transcript = 'Interviewer: Explain caching.\nCandidate: I would use a read-through cache with TTLs because it reduces database latency.';
+    const result = await evaluateInterviewTranscript(transcript, 'Backend Engineer', 'technical');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.evaluation.dimensions).toHaveLength(5);
+    expect(result.evaluation.improvements).toHaveLength(3);
+    expect(result.evaluation.model_version).toBeDefined();
+    for (const dimension of result.evaluation.dimensions ?? []) {
+      expect(dimension.score).toBeGreaterThanOrEqual(1);
+      expect(dimension.score).toBeLessThanOrEqual(5);
+      expect(transcript.toLowerCase()).toContain(dimension.evidence.toLowerCase());
+    }
   });
 });

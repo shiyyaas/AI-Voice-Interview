@@ -3,7 +3,12 @@
 import React, { useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { CompetencyRadarChart } from '@/components/analytics/CompetencyRadarChart';
-import { generateSessionPortfolioMarkdown, downloadMarkdownFile, type PortfolioExportData } from '@/lib/export/session-portfolio';
+import {
+  generateSessionPortfolioMarkdown,
+  downloadMarkdownFile,
+  type PortfolioExportData,
+} from '@/lib/export/session-portfolio';
+import { dimensionLabel, weightedOverallScore, type DimensionName } from '@/lib/evaluation/dimensions';
 import {
   X,
   Download,
@@ -13,6 +18,8 @@ import {
   BookOpen,
   Award,
   Sparkles,
+  Quote,
+  MessageSquare,
 } from 'lucide-react';
 
 interface SessionReviewDrawerProps {
@@ -45,9 +52,27 @@ export function SessionReviewDrawer({
   };
 
   const evalData = portfolioData.evaluation;
+  const dimensions = evalData.dimensions ?? [];
+  const hasCanonical = dimensions.length === 5;
+  const canonicalOverall = hasCanonical
+    ? evalData.canonical_overall_score ??
+      weightedOverallScore(
+        Object.fromEntries(dimensions.map((dimension) => [dimension.name, dimension.score])) as Partial<
+          Record<DimensionName, number>
+        >,
+        evalData.interview_type ?? 'technical'
+      )
+    : null;
+  const improvements = evalData.improvements ?? evalData.weaknesses;
+  const transcript = portfolioData.transcript;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden bg-black/40 backdrop-blur-none flex justify-end animate-in fade-in duration-200">
+    <div
+      className="fixed inset-0 z-50 overflow-hidden bg-black/40 backdrop-blur-none flex justify-end animate-in fade-in duration-200"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="review-drawer-title"
+    >
       <div className="w-full max-w-2xl bg-white h-full border-l-4 border-[#042c60] flex flex-col shadow-none overflow-y-auto">
         <div className="p-6 border-b-2 border-[#e5e5e5] bg-[#ffffff] sticky top-0 z-10 flex items-center justify-between">
           <div className="flex items-center space-x-3">
@@ -58,7 +83,7 @@ export function SessionReviewDrawer({
               <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
                 Session Portfolio Review
               </div>
-              <h2 className="text-xl font-extrabold text-[#042c60]">
+              <h2 id="review-drawer-title" className="text-xl font-extrabold text-[#042c60]">
                 {portfolioData.roleTitle}
               </h2>
             </div>
@@ -77,34 +102,90 @@ export function SessionReviewDrawer({
           <div className="p-6 rounded-[12px] bg-[#f7fff0] border-2 border-[#a5ed6e] flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="space-y-1 text-center sm:text-left">
               <span className="text-xs font-extrabold text-[#58cc02] uppercase tracking-[0.053em]">
-                Overall Score
+                {hasCanonical ? 'Weighted Overall' : 'Legacy Overall Score'}
               </span>
               <div className="text-4xl font-extrabold text-[#042c60]">
-                {evalData.overall_score} <span className="text-lg text-[#777777]">/ 100</span>
+                {hasCanonical ? canonicalOverall?.toFixed(1) : evalData.overall_score}
+                <span className="text-lg text-[#777777]">
+                  {hasCanonical ? ' / 5' : ' / 100'}
+                </span>
               </div>
+              {hasCanonical && (
+                <p className="text-[10px] font-bold text-[#777777] uppercase tracking-[0.053em]">
+                  Confidence is an estimate, not a psychological assessment.
+                </p>
+              )}
             </div>
 
-            <div className="flex items-center space-x-3">
-              <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
-                <div className="text-[10px] font-bold text-[#777777] uppercase">Technical</div>
-                <div className="text-base font-extrabold text-[#042c60]">
-                  {evalData.technical_score}%
+            {hasCanonical ? (
+              <div className="grid grid-cols-2 gap-2">
+                {dimensions.map((dimension) => (
+                  <div
+                    key={dimension.name}
+                    className="text-center px-3 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]"
+                  >
+                    <div className="text-[10px] font-bold text-[#777777] uppercase">
+                      {dimensionLabel(dimension.name)}
+                    </div>
+                    <div className="text-base font-extrabold text-[#042c60]">
+                      {dimension.score} / 5
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex items-center space-x-3">
+                <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
+                  <div className="text-[10px] font-bold text-[#777777] uppercase">Technical</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{evalData.technical_score}%</div>
+                </div>
+                <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
+                  <div className="text-[10px] font-bold text-[#777777] uppercase">Fluency</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{evalData.communication_score}%</div>
+                </div>
+                <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
+                  <div className="text-[10px] font-bold text-[#777777] uppercase">Confidence (est.)</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{evalData.confidence_score}%</div>
                 </div>
               </div>
-              <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
-                <div className="text-[10px] font-bold text-[#777777] uppercase">Fluency</div>
-                <div className="text-base font-extrabold text-[#042c60]">
-                  {evalData.communication_score}%
-                </div>
+            )}
+          </div>
+
+          {hasCanonical && (
+            <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
+              <div className="flex items-center justify-between border-b-2 border-[#e5e5e5] pb-3">
+                <h3 className="text-xs font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
+                  Evidence Scorecard
+                </h3>
+                <span className="text-[11px] font-bold text-[#58cc02] uppercase tracking-[0.053em]">
+                  {dimensions.length} dimensions
+                </span>
               </div>
-              <div className="text-center px-4 py-2 rounded-[12px] bg-white border-2 border-[#e5e5e5]">
-                <div className="text-[10px] font-bold text-[#777777] uppercase">Confidence</div>
-                <div className="text-base font-extrabold text-[#042c60]">
-                  {evalData.confidence_score}%
-                </div>
+
+              <div className="space-y-4">
+                {dimensions.map((dimension) => (
+                  <div key={dimension.name} className="rounded-[12px] border-2 border-[#e5e5e5] p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
+                        {dimensionLabel(dimension.name)}
+                      </span>
+                      <span className="text-sm font-extrabold text-[#58cc02]">{dimension.score} / 5</span>
+                    </div>
+                    <p className="text-xs text-[#4b4b4b] font-medium leading-relaxed">
+                      {dimension.justification}
+                    </p>
+                    <blockquote className="flex items-start space-x-2 rounded-[12px] bg-[#f7fff0] border border-[#a5ed6e] p-3">
+                      <Quote className="w-3.5 h-3.5 text-[#58cc02] shrink-0 mt-0.5" />
+                      <span className="text-xs text-[#042c60] font-medium italic">{dimension.evidence}</span>
+                    </blockquote>
+                    <p className="text-[11px] text-[#1cb0f6] font-bold">
+                      Next step: {dimension.improvement}
+                    </p>
+                  </div>
+                ))}
               </div>
             </div>
-          </div>
+          )}
 
           <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
             <div className="flex items-center justify-between border-b-2 border-[#e5e5e5] pb-3">
@@ -115,7 +196,6 @@ export function SessionReviewDrawer({
                 5 Dimensions
               </span>
             </div>
-
             <CompetencyRadarChart metrics={evalData.competency_scores} size={300} />
           </div>
 
@@ -133,15 +213,13 @@ export function SessionReviewDrawer({
             <div className="border-2 border-[#a5ed6e] bg-[#f7fff0] rounded-[12px] p-5 space-y-3">
               <div className="flex items-center space-x-2 text-[#58cc02]">
                 <CheckCircle2 className="w-4 h-4" />
-                <h4 className="text-xs font-extrabold uppercase tracking-[0.053em]">
-                  Key Strengths
-                </h4>
+                <h4 className="text-xs font-extrabold uppercase tracking-[0.053em]">Key Strengths</h4>
               </div>
               <ul className="space-y-2 text-xs text-[#042c60] font-medium">
-                {evalData.strengths.map((s, i) => (
-                  <li key={i} className="flex items-start space-x-1.5">
+                {evalData.strengths.map((strength, index) => (
+                  <li key={index} className="flex items-start space-x-1.5">
                     <span className="text-[#58cc02] font-bold">•</span>
-                    <span>{s}</span>
+                    <span>{strength}</span>
                   </li>
                 ))}
               </ul>
@@ -150,15 +228,13 @@ export function SessionReviewDrawer({
             <div className="border-2 border-[#1cb0f6] bg-[#f0f9ff] rounded-[12px] p-5 space-y-3">
               <div className="flex items-center space-x-2 text-[#1cb0f6]">
                 <AlertCircle className="w-4 h-4" />
-                <h4 className="text-xs font-extrabold uppercase tracking-[0.053em]">
-                  Growth Areas
-                </h4>
+                <h4 className="text-xs font-extrabold uppercase tracking-[0.053em]">Priority Improvements</h4>
               </div>
               <ul className="space-y-2 text-xs text-[#042c60] font-medium">
-                {evalData.weaknesses.map((w, i) => (
-                  <li key={i} className="flex items-start space-x-1.5">
+                {improvements.map((improvement, index) => (
+                  <li key={index} className="flex items-start space-x-1.5">
                     <span className="text-[#1cb0f6] font-bold">•</span>
-                    <span>{w}</span>
+                    <span>{improvement}</span>
                   </li>
                 ))}
               </ul>
@@ -168,42 +244,65 @@ export function SessionReviewDrawer({
           <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
             <div className="flex items-center space-x-2 text-[#042c60]">
               <BookOpen className="w-4 h-4 text-[#58cc02]" />
-              <h3 className="text-xs font-extrabold uppercase tracking-[0.053em]">
-                Targeted Practice Drills
-              </h3>
+              <h3 className="text-xs font-extrabold uppercase tracking-[0.053em]">Targeted Practice Drills</h3>
             </div>
             <div className="space-y-2.5">
-              {evalData.suggested_exercises.map((ex, i) => (
+              {evalData.suggested_exercises.map((exercise, index) => (
                 <div
-                  key={i}
+                  key={index}
                   className="p-3.5 rounded-[12px] bg-white border-2 border-[#e5e5e5] hover:border-[#a5ed6e] transition-all text-xs text-[#4b4b4b] font-medium flex items-start space-x-2"
                 >
-                  <span className="font-extrabold text-[#58cc02] shrink-0">{i + 1}.</span>
-                  <span>{ex}</span>
+                  <span className="font-extrabold text-[#58cc02] shrink-0">{index + 1}.</span>
+                  <span>{exercise}</span>
                 </div>
               ))}
             </div>
+          </div>
+
+          <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
+            <div className="flex items-center space-x-2 text-[#042c60]">
+              <MessageSquare className="w-4 h-4 text-[#1cb0f6]" />
+              <h3 className="text-xs font-extrabold uppercase tracking-[0.053em]">Transcript</h3>
+            </div>
+            {Array.isArray(transcript) ? (
+              <div className="space-y-3 max-h-[360px] overflow-y-auto pr-1">
+                {transcript.map((message) => (
+                  <div key={message.id} className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
+                        {message.role === 'assistant' ? 'Interviewer (AI)' : 'Candidate'}
+                      </span>
+                      {Number.isFinite(message.timestamp) && (
+                        <span className="text-[10px] text-[#777777]">
+                          {new Date(message.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#4b4b4b] font-medium leading-relaxed whitespace-pre-wrap">
+                      {message.content}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[#4b4b4b] font-medium leading-relaxed whitespace-pre-wrap">
+                {transcript}
+              </p>
+            )}
           </div>
         </div>
 
         <div className="p-6 border-t-2 border-[#e5e5e5] bg-white sticky bottom-0 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="w-full sm:w-auto flex items-center space-x-2">
-            <Button
-              variant="primary"
-              size="md"
-              onClick={handleDownloadMarkdown}
-              className="flex-1 sm:flex-initial"
-            >
+            <Button variant="primary" size="md" onClick={handleDownloadMarkdown} className="flex-1 sm:flex-initial">
               <Download className="w-4 h-4 mr-1.5" />
               {downloadSuccess ? 'Downloaded!' : 'Export Portfolio (.md)'}
             </Button>
 
-            <Button
-              variant="secondary"
-              size="md"
-              onClick={handlePrint}
-              className="flex-1 sm:flex-initial"
-            >
+            <Button variant="secondary" size="md" onClick={handlePrint} className="flex-1 sm:flex-initial">
               <Printer className="w-4 h-4 mr-1.5" />
               Print Portfolio
             </Button>

@@ -57,7 +57,7 @@ export default function LoginPage() {
     <div className="min-h-screen flex flex-col bg-white">
       <Navbar isGuest={true} />
 
-      <main className="flex-1 flex items-center justify-center px-4 py-10">
+      <main id="main-content" className="flex-1 flex items-center justify-center px-4 py-10">
         <div className="w-full max-w-md space-y-6">
           <div className="text-center space-y-2">
             <div className="w-14 h-14 mx-auto rounded-[12px] bg-[#58cc02] flex items-center justify-center border-b-4 border-[#46a302]">

@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { generateInterviewPrompt } from '@/lib/interview/gemini';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
+import { createGuestToken } from '@/lib/supabase/guest-token';
+import { checkSessionAccess } from '@/lib/supabase/ownership';
+import { defaultTechStackForRole, findRoleDefinition, roleCatalogueTitles } from '@/lib/interview/roles';
 import {
   checkRateLimit,
   clientIdentifier,
@@ -26,9 +29,20 @@ const VALID_EXPERIENCE_LEVELS: ExperienceLevel[] = [
 const VALID_INTERVIEW_TYPES: InterviewType[] = [
   'technical',
   'behavioral',
-  'system_design',
   'mixed',
 ];
+
+const MIN_QUESTIONS = 6;
+const MAX_QUESTIONS = 10;
+const MIN_DURATION_MINUTES = 1;
+const MAX_DURATION_MINUTES = 120;
+
+function badRequest(error: string): NextResponse<CreateInterviewConfigResponse> {
+  return NextResponse.json<CreateInterviewConfigResponse>(
+    { success: false, config_id: '', system_prompt: '', error },
+    { status: 400 }
+  );
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -46,7 +60,6 @@ export async function POST(req: NextRequest) {
     }
 
     const body = (await req.json()) as CreateInterviewConfigRequest;
-
     const {
       job_role,
       experience_level,
@@ -55,6 +68,7 @@ export async function POST(req: NextRequest) {
       session_id,
       interview_type = 'technical',
       duration_minutes = 15,
+      guest_token,
     } = body;
 
     const auth = await resolveRequestAuth(req);
@@ -71,220 +85,273 @@ export async function POST(req: NextRequest) {
     }
     const userId = auth.userId;
 
-    // Structural validation checks
-    if (!job_role || typeof job_role !== 'string' || !job_role.trim()) {
-      return NextResponse.json<CreateInterviewConfigResponse>(
-        {
-          success: false,
-          config_id: '',
-          system_prompt: '',
-          error: 'Field "job_role" is required and must be a non-empty string.',
-        },
-        { status: 400 }
+    const roleTitle = typeof job_role === 'string' ? job_role.trim() : '';
+    if (!roleTitle) {
+      return badRequest('Field "job_role" is required and must be a non-empty string.');
+    }
+    if (!findRoleDefinition(roleTitle)) {
+      return badRequest(
+        `Unknown role. Allowed roles: ${roleCatalogueTitles().join(', ')}`
       );
     }
 
     const normalizedExpLevel = (
       typeof experience_level === 'string' ? experience_level.toLowerCase().trim() : ''
     ) as ExperienceLevel;
-
     if (!VALID_EXPERIENCE_LEVELS.includes(normalizedExpLevel)) {
-      return NextResponse.json<CreateInterviewConfigResponse>(
-        {
-          success: false,
-          config_id: '',
-          system_prompt: '',
-          error: `Invalid "experience_level". Allowed values: ${VALID_EXPERIENCE_LEVELS.join(', ')}`,
-        },
-        { status: 400 }
+      return badRequest(
+        `Invalid "experience_level". Allowed values: ${VALID_EXPERIENCE_LEVELS.join(', ')}`
       );
     }
 
-    if (!Array.isArray(tech_stack) || tech_stack.length === 0) {
-      return NextResponse.json<CreateInterviewConfigResponse>(
-        {
-          success: false,
-          config_id: '',
-          system_prompt: '',
-          error: 'Field "tech_stack" must be a non-empty array of strings.',
-        },
-        { status: 400 }
+    let sanitizedTechStack: string[];
+    if (tech_stack === undefined || tech_stack === null) {
+      sanitizedTechStack = defaultTechStackForRole(roleTitle);
+    } else if (!Array.isArray(tech_stack)) {
+      return badRequest('Field "tech_stack" must be an array of strings when provided.');
+    } else {
+      sanitizedTechStack = tech_stack
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim());
+      if (sanitizedTechStack.length === 0) {
+        sanitizedTechStack = defaultTechStackForRole(roleTitle);
+      }
+    }
+
+    const parsedQuestionCount = question_count === undefined ? 7 : Number(question_count);
+    if (
+      !Number.isInteger(parsedQuestionCount) ||
+      parsedQuestionCount < MIN_QUESTIONS ||
+      parsedQuestionCount > MAX_QUESTIONS
+    ) {
+      return badRequest(
+        `Field "question_count" must be an integer between ${MIN_QUESTIONS} and ${MAX_QUESTIONS}.`
       );
     }
 
-    const sanitizedTechStack = tech_stack
-      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-      .map((item) => item.trim());
-
-    if (sanitizedTechStack.length === 0) {
-      return NextResponse.json<CreateInterviewConfigResponse>(
-        {
-          success: false,
-          config_id: '',
-          system_prompt: '',
-          error: 'Field "tech_stack" must contain at least one valid string.',
-        },
-        { status: 400 }
+    const parsedDuration = duration_minutes === undefined ? 15 : Number(duration_minutes);
+    if (
+      !Number.isInteger(parsedDuration) ||
+      parsedDuration < MIN_DURATION_MINUTES ||
+      parsedDuration > MAX_DURATION_MINUTES
+    ) {
+      return badRequest(
+        `Field "duration_minutes" must be an integer between ${MIN_DURATION_MINUTES} and ${MAX_DURATION_MINUTES}.`
       );
     }
 
-    const parsedQuestionCount = Number(question_count);
-    if (!Number.isInteger(parsedQuestionCount) || parsedQuestionCount < 1 || parsedQuestionCount > 25) {
-      return NextResponse.json<CreateInterviewConfigResponse>(
-        {
-          success: false,
-          config_id: '',
-          system_prompt: '',
-          error: 'Field "question_count" must be an integer between 1 and 25.',
-        },
-        { status: 400 }
+    if (!VALID_INTERVIEW_TYPES.includes(interview_type as InterviewType)) {
+      return badRequest(
+        `Invalid "interview_type". Allowed values: ${VALID_INTERVIEW_TYPES.join(', ')}`
       );
     }
+    const normalizedInterviewType = interview_type as InterviewType;
 
-    const normalizedInterviewType: InterviewType = VALID_INTERVIEW_TYPES.includes(
-      interview_type as InterviewType
-    )
-      ? (interview_type as InterviewType)
-      : 'technical';
-
-    // Step 1: Synthesize dynamic system prompt using Gemini (gemini-2.5-flash)
     const systemPrompt = await generateInterviewPrompt({
-      jobRole: job_role.trim(),
+      jobRole: roleTitle,
       experienceLevel: normalizedExpLevel,
       techStack: sanitizedTechStack,
       questionCount: parsedQuestionCount,
+      interviewType: normalizedInterviewType,
+      durationMinutes: parsedDuration,
     });
 
-    // Step 2: Supabase transaction layer
-    const supabase = getSupabaseServerClient();
+    const supabase = getSupabaseServerClient(auth.token ?? undefined);
 
-    // Check if an existing session is provided with a config
+    let targetSessionId = typeof session_id === 'string' && session_id.trim() ? session_id.trim() : undefined;
     let existingConfigId: string | null = null;
-    let targetSessionId = session_id;
+    let existingGuestTokenHash: string | null = null;
 
-    if (session_id) {
-      const { data: sessionData, error: sessionFetchError } = await (supabase
+    if (targetSessionId) {
+      const { data: sessionData, error: sessionFetchError } = await supabase
         .from('interview_sessions')
-        .select('id, config_id, user_id')
-        .eq('id', session_id)
-        .maybeSingle() as any);
+        .select('id, config_id, user_id, guest_token_hash')
+        .eq('id', targetSessionId)
+        .maybeSingle();
 
       if (sessionFetchError) {
-        console.warn('[InterviewCreateRoute] Error fetching session:', sessionFetchError);
-      } else if (sessionData) {
-        if ((sessionData.user_id ?? null) !== (userId ?? null)) {
-          return NextResponse.json<CreateInterviewConfigResponse>(
-            {
-              success: false,
-              config_id: '',
-              system_prompt: '',
-              error: 'You do not have access to this interview session.',
-            },
-            { status: 403 }
-          );
-        }
-        existingConfigId = (sessionData as { config_id: string | null }).config_id;
+        console.error('[InterviewCreateRoute] Error fetching session:', sessionFetchError);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Could not load the session.' },
+          { status: 500 }
+        );
       }
+
+      if (!sessionData) {
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          {
+            success: false,
+            config_id: '',
+            system_prompt: '',
+            error: `Interview session "${targetSessionId}" was not found.`,
+          },
+          { status: 404 }
+        );
+      }
+
+      const access = checkSessionAccess({
+        sessionUserId: sessionData.user_id,
+        requesterUserId: userId,
+        guestTokenHash: sessionData.guest_token_hash,
+        guestToken: guest_token,
+      });
+      if (!access.ok) {
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: access.error },
+          { status: access.status }
+        );
+      }
+
+      existingConfigId = sessionData.config_id;
+      existingGuestTokenHash = sessionData.guest_token_hash;
     }
 
     let configId = existingConfigId;
 
     if (configId) {
-      // Update existing config
+      const { data: configRow, error: configLookupError } = await supabase
+        .from('interview_configs')
+        .select('user_id')
+        .eq('id', configId)
+        .maybeSingle();
+
+      if (configLookupError) {
+        console.error('[InterviewCreateRoute] Error loading config:', configLookupError);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Could not load the interview config.' },
+          { status: 500 }
+        );
+      }
+      if (!configRow) {
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Interview config not found.' },
+          { status: 404 }
+        );
+      }
+      if ((configRow.user_id ?? null) !== (userId ?? null)) {
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          {
+            success: false,
+            config_id: '',
+            system_prompt: '',
+            error: 'You do not have access to this interview config.',
+          },
+          { status: 403 }
+        );
+      }
+
       const { data: updatedConfig, error: updateError } = await supabase
         .from('interview_configs')
         .update({
-          role_title: job_role.trim(),
+          role_title: roleTitle,
           experience_level: normalizedExpLevel,
           technical_stack: sanitizedTechStack,
           interview_type: normalizedInterviewType,
           system_prompt: systemPrompt,
-          duration_minutes: Number(duration_minutes) || 15,
+          duration_minutes: parsedDuration,
           updated_at: new Date().toISOString(),
         })
         .eq('id', configId)
         .select('id')
         .single();
 
-      if (updateError) {
+      if (updateError || !updatedConfig) {
         console.error('[InterviewCreateRoute] Failed to update interview config:', updateError);
-        throw new Error(`Failed to update config: ${updateError.message}`);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Failed to update interview config.' },
+          { status: 500 }
+        );
       }
       configId = updatedConfig.id;
     } else {
-      // Create new interview_configs record
       const { data: newConfig, error: insertError } = await supabase
         .from('interview_configs')
         .insert({
           user_id: userId,
-          role_title: job_role.trim(),
+          role_title: roleTitle,
           industry: 'Software Engineering',
           experience_level: normalizedExpLevel,
           technical_stack: sanitizedTechStack,
           interview_type: normalizedInterviewType,
           system_prompt: systemPrompt,
-          duration_minutes: Number(duration_minutes) || 15,
+          duration_minutes: parsedDuration,
           is_template: false,
         })
         .select('id')
         .single();
 
-      if (insertError) {
+      if (insertError || !newConfig) {
         console.error('[InterviewCreateRoute] Failed to insert interview config:', insertError);
-        throw new Error(`Failed to insert config: ${insertError.message}`);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Failed to create interview config.' },
+          { status: 500 }
+        );
       }
       configId = newConfig.id;
     }
 
-    // If session_id was provided, ensure it links to this config_id
+    const issuedGuestToken = !userId && !existingGuestTokenHash ? createGuestToken() : null;
+
     if (targetSessionId) {
       const { error: sessionUpdateError } = await supabase
         .from('interview_sessions')
         .update({
           config_id: configId,
           updated_at: new Date().toISOString(),
+          ...(issuedGuestToken ? { guest_token_hash: issuedGuestToken.hash } : {}),
         })
         .eq('id', targetSessionId);
 
       if (sessionUpdateError) {
-        console.warn('[InterviewCreateRoute] Could not update session with config_id:', sessionUpdateError);
+        console.error('[InterviewCreateRoute] Could not update session with config_id:', sessionUpdateError);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Failed to link the session.' },
+          { status: 500 }
+        );
       }
     } else {
-      // Create a new session entry for tracking
       const { data: newSession, error: newSessionError } = await supabase
         .from('interview_sessions')
         .insert({
           user_id: userId,
           config_id: configId,
           session_status: 'idle',
+          guest_token_hash: issuedGuestToken?.hash ?? null,
         })
         .select('id')
         .single();
 
-      if (newSessionError) {
-        console.warn('[InterviewCreateRoute] Could not create new session:', newSessionError);
-      } else if (newSession) {
-        targetSessionId = newSession.id;
+      if (newSessionError || !newSession) {
+        console.error('[InterviewCreateRoute] Could not create new session:', newSessionError);
+        return NextResponse.json<CreateInterviewConfigResponse>(
+          { success: false, config_id: '', system_prompt: '', error: 'Failed to create the interview session.' },
+          { status: 500 }
+        );
       }
+      targetSessionId = newSession.id;
     }
 
     return NextResponse.json<CreateInterviewConfigResponse>(
       {
         success: true,
         config_id: configId,
-        session_id: targetSessionId || undefined,
+        session_id: targetSessionId,
         system_prompt: systemPrompt,
+        guest_token:
+          issuedGuestToken?.token ?? (existingGuestTokenHash && guest_token ? guest_token : null),
+        duration_minutes: parsedDuration,
+        question_count: parsedQuestionCount,
       },
       { status: 201 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[InterviewCreateRoute] Unhandled error during interview creation:', error);
     return NextResponse.json<CreateInterviewConfigResponse>(
       {
         success: false,
         config_id: '',
         system_prompt: '',
-        error: error.message || 'Internal server error while creating interview configuration.',
+        error: error instanceof Error ? error.message : 'Internal server error while creating interview configuration.',
       },
       { status: 500 }
     );

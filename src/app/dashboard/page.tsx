@@ -15,15 +15,22 @@ import { INTERVIEW_BLUEPRINTS } from '@/lib/interview/blueprints';
 import { useAuth } from '@/context/AuthContext';
 import {
   averageCompetency,
+  averageDimensions,
   averageGuestCompetency,
+  averageGuestDimensions,
   EMPTY_COMPETENCY,
+  EMPTY_DIMENSION_AVERAGES,
   formatRelativeDate,
   guestRecordToPortfolio,
   historySessionToPortfolio,
   strongestAndWeakest,
+  strongestAndWeakestDimensions,
   type HistorySession,
   type StoredGuestSession,
 } from '@/lib/interview/history';
+import { loadGuestSessions } from '@/lib/interview/guest-storage';
+import { DIMENSION_NAMES, dimensionLabel, weightedOverallScore } from '@/lib/evaluation/dimensions';
+import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import {
   Clock,
@@ -44,7 +51,15 @@ export default function DashboardPage() {
   const { user, accessToken, isLoading: authLoading } = useAuth();
   const [activeTab, setActiveTab] = useState<'blueprints' | 'analytics'>('blueprints');
   const [selectedRole, setSelectedRole] = useState<string>(INTERVIEW_BLUEPRINTS[0].id);
+  const selectedBlueprint = INTERVIEW_BLUEPRINTS.find((role) => role.id === selectedRole) ?? INTERVIEW_BLUEPRINTS[0];
+  const [experienceLevel, setExperienceLevel] = useState<ExperienceLevel>(selectedBlueprint.experienceLevel);
+  const [interviewType, setInterviewType] = useState<InterviewType>(selectedBlueprint.interviewType);
+  const [durationMinutes, setDurationMinutes] = useState<number>(selectedBlueprint.duration);
+  const [questionCount, setQuestionCount] = useState<number>(selectedBlueprint.questionCount);
   const [historySessions, setHistorySessions] = useState<HistorySession[]>([]);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [guestRecords, setGuestRecords] = useState<StoredGuestSession[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -52,16 +67,7 @@ export default function DashboardPage() {
   const [isReviewOpen, setIsReviewOpen] = useState(false);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const stored = localStorage.getItem('vocalprep_guest_sessions');
-      const parsed = stored ? JSON.parse(stored) : [];
-      if (Array.isArray(parsed)) {
-        setGuestRecords(parsed);
-      }
-    } catch {
-      // ignore malformed local history
-    }
+    setGuestRecords(loadGuestSessions());
   }, []);
 
   useEffect(() => {
@@ -140,6 +146,28 @@ export default function DashboardPage() {
   const { strongest, weakest } = strongestAndWeakest(
     hasSessions ? aggregateCompetency : EMPTY_COMPETENCY
   );
+  const aggregateDimensions = useMemo(
+    () => (user ? averageDimensions(historySessions) : averageGuestDimensions(guestRecords)),
+    [user, historySessions, guestRecords]
+  );
+  const hasDimensionData = DIMENSION_NAMES.some((name) => aggregateDimensions[name] > 0);
+  const { strongest: strongestDimension, weakest: weakestDimension } =
+    strongestAndWeakestDimensions(hasDimensionData ? aggregateDimensions : EMPTY_DIMENSION_AVERAGES);
+  const strongestDisplay = hasDimensionData
+    ? { label: strongestDimension.label, value: `${strongestDimension.score.toFixed(1)} / 5` }
+    : { label: strongest.label, value: `${strongest.score}% proficiency` };
+  const growthDisplay = hasDimensionData
+    ? { label: weakestDimension.label, value: `${weakestDimension.score.toFixed(1)} / 5` }
+    : { label: weakest.label, value: `${weakest.score}% proficiency` };
+  const canonicalTrend = dataPoints.some((point) => typeof point.canonicalOverall === 'number');
+  const canonicalPoints = dataPoints.filter((point) => typeof point.canonicalOverall === 'number');
+  const averageCanonicalScore =
+    canonicalPoints.length > 0
+      ? canonicalPoints.reduce((total, point) => total + (point.canonicalOverall ?? 0), 0) /
+        canonicalPoints.length
+      : 0;
+  const launchHref = `/interview/guest?blueprint=${selectedRole}&experience=${experienceLevel}&type=${interviewType}&duration=${durationMinutes}&questions=${questionCount}`;
+  const textModeHref = `/interview/text?role=${encodeURIComponent(selectedBlueprint.title)}&experience=${experienceLevel}&type=${interviewType}`;
 
   const openReview = (point: ScoreDataPoint) => {
     if (user) {
@@ -162,15 +190,44 @@ export default function DashboardPage() {
 
   const isLoading = authLoading || isHistoryLoading;
 
+  const selectBlueprint = (roleId: string) => {
+    const role = INTERVIEW_BLUEPRINTS.find((item) => item.id === roleId);
+    setSelectedRole(roleId);
+    if (role) {
+      setExperienceLevel(role.experienceLevel);
+      setInterviewType(role.interviewType);
+      setDurationMinutes(role.duration);
+      setQuestionCount(role.questionCount);
+    }
+  };
+
+  const loadMoreHistory = async () => {
+    if (!accessToken || isLoadingMore) return;
+    setIsLoadingMore(true);
+    try {
+      const res = await fetch(`/api/interview/history?limit=100&offset=${historyOffset}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setHistorySessions((prev) => [...prev, ...(Array.isArray(data.sessions) ? data.sessions : [])]);
+        setHistoryHasMore(Boolean(data.pagination?.hasMore));
+        setHistoryOffset((prev) => prev + 100);
+      }
+    } finally {
+      setIsLoadingMore(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-white">
       <Navbar isGuest={!user} />
 
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 md:py-12">
+      <main id="main-content" className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 md:py-12">
         <div className="mb-8 p-6 rounded-[12px] bg-[#d7ffb8] border-2 border-[#a5ed6e] flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center space-x-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#58cc02]" />
+              <span className="w-2.5 h-2.5 rounded-circle bg-[#58cc02]" />
               <h2 className="font-extrabold text-lg text-[#042c60] uppercase tracking-[0.053em]">
                 {user ? 'Account History Active' : 'Guest Mode Ready'}
               </h2>
@@ -191,7 +248,7 @@ export default function DashboardPage() {
                 </Button>
               </Link>
             )}
-            <Link href={`/interview/guest?blueprint=${selectedRole}`}>
+            <Link href={launchHref}>
               <Button size="md" variant="primary">
                 Launch Instant Session
                 <ChevronRight className="w-4 h-4 ml-1" />
@@ -243,7 +300,7 @@ export default function DashboardPage() {
                 return (
                   <div
                     key={role.id}
-                    onClick={() => setSelectedRole(role.id)}
+                    onClick={() => selectBlueprint(role.id)}
                     className={`cursor-pointer p-6 rounded-[12px] border-2 transition-all flex flex-col justify-between ${
                       isSelected
                         ? 'border-[#58cc02] bg-[#f7fff0] border-b-[4px] border-b-[#46a302]'
@@ -303,7 +360,7 @@ export default function DashboardPage() {
                 </p>
               </div>
 
-              <Link href={`/interview/guest?blueprint=${selectedRole}`} className="w-full sm:w-auto">
+              <Link href={launchHref} className="w-full sm:w-auto">
                 <Button size="lg" variant="blue" className="w-full sm:w-auto">
                   Start Voice Session
                 </Button>
@@ -357,7 +414,11 @@ export default function DashboardPage() {
                   Average Score
                 </div>
                 <div className="text-3xl font-extrabold text-[#042c60]">
-                  {isLoading || !hasSessions ? '—' : `${averageScore}%`}
+                  {isLoading || !hasSessions
+                    ? '—'
+                    : canonicalTrend
+                      ? `${averageCanonicalScore.toFixed(1)} / 5`
+                      : `${averageScore}%`}
                 </div>
                 <div className="text-[11px] text-[#58cc02] font-bold">
                   {hasSessions ? 'Across completed sessions' : 'No completed sessions yet'}
@@ -369,10 +430,10 @@ export default function DashboardPage() {
                   Strongest Dimension
                 </div>
                 <div className="text-xl font-extrabold text-[#042c60] truncate">
-                  {hasSessions ? strongest.label : '—'}
+                  {hasSessions ? strongestDisplay.label : '—'}
                 </div>
                 <div className="text-[11px] text-[#1cb0f6] font-bold">
-                  {hasSessions ? `${strongest.score}% proficiency` : 'Complete a session to see this'}
+                  {hasSessions ? strongestDisplay.value : 'Complete a session to see this'}
                 </div>
               </div>
 
@@ -381,10 +442,10 @@ export default function DashboardPage() {
                   Target Growth Area
                 </div>
                 <div className="text-xl font-extrabold text-[#042c60] truncate">
-                  {hasSessions ? weakest.label : '—'}
+                  {hasSessions ? growthDisplay.label : '—'}
                 </div>
                 <div className="text-[11px] text-[#ff9600] font-bold">
-                  {hasSessions ? `${weakest.score}% proficiency` : 'Complete a session to see this'}
+                  {hasSessions ? growthDisplay.value : 'Complete a session to see this'}
                 </div>
               </div>
             </div>
@@ -451,7 +512,7 @@ export default function DashboardPage() {
                   <p className="text-xs text-[#777777]">
                     Complete a mock interview to populate your ledger and export a portfolio.
                   </p>
-                  <Link href={`/interview/guest?blueprint=${selectedRole}`} className="inline-block pt-2">
+                  <Link href={launchHref} className="inline-block pt-2">
                     <Button variant="primary" size="sm">
                       Start your first session
                     </Button>
@@ -470,7 +531,8 @@ export default function DashboardPage() {
                             {session.roleTitle}
                           </span>
                           <span className="px-2 py-0.5 rounded-[12px] bg-[#d7ffb8] border border-[#a5ed6e] text-[10px] font-bold text-[#042c60] uppercase">
-                            Score {session.overallScore}%
+                            Score {session.canonicalOverall?.toFixed(1) ?? session.overallScore}
+                            {session.canonicalOverall ? ' / 5' : '%'}
                           </span>
                         </div>
                         <div className="text-xs text-[#777777] font-medium">
