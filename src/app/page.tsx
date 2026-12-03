@@ -9,7 +9,7 @@ export default function HomePage() {
       <Navbar isGuest={true} />
 
       {/* Hero Section */}
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-20 flex flex-col justify-center">
+      <main id="main-content" className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-20 flex flex-col justify-center">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
 
           {/* Left Column: Heading and Hero CTA Stack */}
@@ -66,7 +66,7 @@ export default function HomePage() {
             <div className="bg-[#ffffff] border-2 border-[#e5e5e5] rounded-[12px] p-6 sm:p-8 space-y-6">
               <div className="flex items-center justify-between border-b-2 border-[#e5e5e5] pb-4">
                 <div className="flex items-center space-x-2">
-                  <div className="w-3 h-3 rounded-full bg-[#58cc02]" />
+                  <div className="w-3 h-3 rounded-circle bg-[#58cc02]" />
                   <span className="text-xs font-bold uppercase tracking-[0.053em] text-[#042c60]">
                     Live Engine Ready
                   </span>
@@ -161,7 +161,7 @@ export default function HomePage() {
       {/* Footer */}
       <footer className="border-t-2 border-[#e5e5e5] py-8 text-center text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
         <div className="max-w-[1200px] mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <span>&copy; {new Date().getFullYear()} VocalPrep AI. Built with Vapi & Supabase.</span>
+          <span>&copy; {new Date().getFullYear()} InterviewLoop. Evidence-grounded feedback, built with Next.js, Supabase, and Gemini.</span>
           <div className="flex items-center space-x-4">
             <Link href="/dashboard" className="hover:text-[#58cc02]">Dashboard</Link>
             <Link href="/interview/guest" className="hover:text-[#58cc02]">Live Interview</Link>

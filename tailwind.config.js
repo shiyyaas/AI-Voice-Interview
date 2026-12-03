@@ -34,7 +34,8 @@ module.exports = {
         lg: '12px',
         xl: '12px',
         '2xl': '12px',
-        full: '12px', // strictly 12px everywhere per design.md ("Set border-radius to 12px on all buttons, links, and pills — this is the only radius in the system")
+        full: '12px', // pills and buttons stay 12px per DESIGN.md
+        circle: '9999px', // true circles for status dots only
       },
       boxShadow: {
         'btn-green': '0 3px 0 #46a302',

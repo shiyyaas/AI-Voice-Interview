@@ -2,6 +2,13 @@ import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import type { CompetencyMetrics } from '@/lib/supabase/types';
 import type { VoiceMessage } from '@/lib/voice/types';
+import {
+  DIMENSION_NAMES,
+  dimensionLabel,
+  isDimensionName,
+  type DimensionName,
+} from '@/lib/evaluation/dimensions';
+import type { CanonicalDimension } from '@/lib/evaluation/rubric';
 
 export interface HistoryFeedback {
   overallScore: number;
@@ -13,6 +20,10 @@ export interface HistoryFeedback {
   suggestedExercises: string[];
   keyTakeaways: string;
   competencyScores: CompetencyMetrics;
+  dimensions?: CanonicalDimension[];
+  improvements?: string[];
+  modelVersion?: string;
+  interviewType?: string;
 }
 
 export interface HistorySession {
@@ -40,6 +51,7 @@ export interface StoredGuestSession {
   transcript?: unknown;
   durationSeconds?: number;
   candidateType?: string;
+  schemaVersion?: number;
 }
 
 export const EMPTY_COMPETENCY: CompetencyMetrics = {
@@ -79,6 +91,39 @@ export function extractStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
+export function extractDimensions(value: unknown): CanonicalDimension[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item): CanonicalDimension | null => {
+      if (!item || typeof item !== 'object') return null;
+      const record = item as Record<string, unknown>;
+      if (!isDimensionName(record.name)) return null;
+      const score = Number(record.score);
+      if (!Number.isFinite(score)) return null;
+      return {
+        name: record.name,
+        score: Math.min(5, Math.max(1, Math.round(score))),
+        justification: typeof record.justification === 'string' ? record.justification : '',
+        evidence: typeof record.evidence === 'string' ? record.evidence : '',
+        improvement: typeof record.improvement === 'string' ? record.improvement : '',
+      };
+    })
+    .filter((item): item is CanonicalDimension => item !== null);
+}
+
+function timestampToMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1_000_000_000_000 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return timestampToMs(numeric);
+  }
+  return null;
+}
+
 export function transcriptToVoiceMessages(value: unknown): VoiceMessage[] | string {
   if (typeof value === 'string' && value.trim()) return value;
 
@@ -86,22 +131,40 @@ export function transcriptToVoiceMessages(value: unknown): VoiceMessage[] | stri
     const messages = value
       .map((item, index): VoiceMessage | null => {
         if (!item || typeof item !== 'object') return null;
-        const record = item as { role?: unknown; content?: unknown; transcript?: unknown };
+        const record = item as {
+          role?: unknown;
+          content?: unknown;
+          text?: unknown;
+          transcript?: unknown;
+          timestamp?: unknown;
+          started_at_ms?: unknown;
+          start?: unknown;
+        };
         const content =
           typeof record.content === 'string'
             ? record.content
-            : typeof record.transcript === 'string'
-              ? record.transcript
-              : null;
-        if (!content) return null;
+            : typeof record.text === 'string'
+              ? record.text
+              : typeof record.transcript === 'string'
+                ? record.transcript
+                : null;
+        if (!content || !content.trim()) return null;
 
         const role: VoiceMessage['role'] =
-          record.role === 'assistant' || record.role === 'bot' ? 'assistant' : 'user';
+          record.role === 'assistant' || record.role === 'bot' || record.role === 'interviewer'
+            ? 'assistant'
+            : 'user';
+        const timestamp =
+          timestampToMs(record.timestamp) ??
+          timestampToMs(record.started_at_ms) ??
+          timestampToMs(record.start) ??
+          Date.now();
+
         return {
           id: String(index + 1),
           role,
-          content,
-          timestamp: Date.now(),
+          content: content.trim(),
+          timestamp,
         };
       })
       .filter((message): message is VoiceMessage => message !== null);
@@ -117,7 +180,7 @@ export function formatRelativeDate(iso: string | null | undefined): string {
   const timestamp = new Date(iso).getTime();
   if (!Number.isFinite(timestamp)) return iso;
 
-  const diffMs = Date.now() - timestamp;
+  const diffMs = Math.max(0, Date.now() - timestamp);
   const minutes = Math.floor(diffMs / 60_000);
   if (minutes < 1) return 'Just now';
   if (minutes < 60) return `${minutes} min ago`;
@@ -133,15 +196,15 @@ export function formatRelativeDate(iso: string | null | undefined): string {
 
 export function historySessionToPortfolio(session: HistorySession): PortfolioExportData {
   const feedback = session.feedback;
-  const overall = feedback?.overallScore ?? 0;
-  const technical = feedback?.technicalScore ?? overall;
-  const communication = feedback?.communicationScore ?? overall;
+  const overall = clampScore(feedback?.overallScore, 0);
+  const technical = clampScore(feedback?.technicalScore, overall);
+  const communication = clampScore(feedback?.communicationScore, overall);
 
   return {
     sessionId: session.id,
     roleTitle: session.roleTitle,
     candidateType: 'Registered Candidate',
-    date: formatRelativeDate(session.createdAt),
+    date: formatRelativeDate(session.endedAt ?? session.startedAt ?? session.createdAt),
     durationSeconds: session.durationSeconds || undefined,
     evaluation: {
       overall_score: overall,
@@ -159,15 +222,19 @@ export function historySessionToPortfolio(session: HistorySession): PortfolioExp
         problemSolving: overall,
         codeQuality: technical,
       },
+      dimensions: feedback?.dimensions,
+      improvements: feedback?.improvements,
+      model_version: feedback?.modelVersion,
+      interview_type: feedback?.interviewType as PortfolioExportData['evaluation']['interview_type'],
     },
     transcript: transcriptToVoiceMessages(session.transcript),
   };
 }
 
 export function guestRecordToPortfolio(record: StoredGuestSession): PortfolioExportData {
-  const overall = record.overallScore;
-  const technical = record.technicalScore ?? overall;
-  const communication = record.communicationScore ?? overall;
+  const overall = clampScore(record.overallScore, 0);
+  const technical = clampScore(record.technicalScore, overall);
+  const communication = clampScore(record.communicationScore, overall);
 
   return {
     sessionId: record.sessionId || record.id || 'unknown-session',
@@ -226,9 +293,9 @@ export function averageGuestCompetency(records: StoredGuestSession[]): Competenc
 
   const totals = { ...EMPTY_COMPETENCY };
   for (const record of records) {
-    const overall = record.overallScore;
-    const technical = record.technicalScore ?? overall;
-    const communication = record.communicationScore ?? overall;
+    const overall = clampScore(record.overallScore, 0);
+    const technical = clampScore(record.technicalScore, overall);
+    const communication = clampScore(record.communicationScore, overall);
     const scores = record.evaluation?.competency_scores ?? {
       syntaxAccuracy: technical,
       systemArchitecture: overall,
@@ -277,4 +344,61 @@ export function strongestAndWeakest(metrics: CompetencyMetrics): {
     strongest: sorted[0],
     weakest: sorted[sorted.length - 1],
   };
+}
+
+export type DimensionAverages = Record<DimensionName, number>;
+
+export const EMPTY_DIMENSION_AVERAGES: DimensionAverages = {
+  technical_accuracy: 0,
+  structure: 0,
+  relevance: 0,
+  communication: 0,
+  confidence: 0,
+};
+
+function averageDimensionList(dimensionLists: CanonicalDimension[][]): DimensionAverages {
+  const lists = dimensionLists.filter((list) => list.length > 0);
+  if (lists.length === 0) return { ...EMPTY_DIMENSION_AVERAGES };
+
+  const totals = { ...EMPTY_DIMENSION_AVERAGES };
+  const counts = { ...EMPTY_DIMENSION_AVERAGES };
+
+  for (const list of lists) {
+    for (const dimension of list) {
+      totals[dimension.name] += dimension.score;
+      counts[dimension.name] += 1;
+    }
+  }
+
+  return Object.fromEntries(
+    DIMENSION_NAMES.map((name) => [
+      name,
+      counts[name] > 0 ? Math.round((totals[name] / counts[name]) * 100) / 100 : 0,
+    ])
+  ) as DimensionAverages;
+}
+
+export function averageDimensions(sessions: HistorySession[]): DimensionAverages {
+  return averageDimensionList(
+    sessions.map((session) => session.feedback?.dimensions ?? []).filter((list) => list.length > 0)
+  );
+}
+
+export function averageGuestDimensions(records: StoredGuestSession[]): DimensionAverages {
+  return averageDimensionList(
+    records.map((record) => record.evaluation?.dimensions ?? []).filter((list) => list.length > 0)
+  );
+}
+
+export function strongestAndWeakestDimensions(metrics: DimensionAverages): {
+  strongest: { name: DimensionName; label: string; score: number };
+  weakest: { name: DimensionName; label: string; score: number };
+} {
+  const entries = DIMENSION_NAMES.map((name) => ({
+    name,
+    label: dimensionLabel(name),
+    score: metrics[name],
+  }));
+  const sorted = [...entries].sort((a, b) => b.score - a.score);
+  return { strongest: sorted[0], weakest: sorted[sorted.length - 1] };
 }

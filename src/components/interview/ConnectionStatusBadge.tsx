@@ -73,7 +73,7 @@ export function ConnectionStatusBadge({
           stateMeta.textColor
         )}
       >
-        <span className={cn('w-2.5 h-2.5 rounded-full', stateMeta.dotColor)} />
+        <span className={cn('w-2.5 h-2.5 rounded-circle', stateMeta.dotColor)} />
         <span>{stateMeta.label}</span>
       </div>
 

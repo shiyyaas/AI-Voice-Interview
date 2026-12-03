@@ -16,6 +16,13 @@ export interface VapiAgentConfig {
   [key: string]: unknown;
 }
 
+export class VoiceProviderNotConfiguredError extends Error {
+  constructor(message = 'Vapi is not configured.') {
+    super(message);
+    this.name = 'VoiceProviderNotConfiguredError';
+  }
+}
+
 export interface VapiCallInitiationResult {
   callId: string;
   webCallUrl?: string | null;
@@ -56,18 +63,9 @@ export async function initiateVapiCall(params: {
   };
 
   if (!vapiApiKey || vapiApiKey.includes('placeholder') || vapiApiKey.includes('demo')) {
-    console.warn('[VapiServer] No valid VAPI_API_KEY found. Generating simulated runtime call credentials.');
-    const simulatedCallId = `vapi_call_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    return {
-      callId: simulatedCallId,
-      webCallUrl: `https://vapi.ai/call/${simulatedCallId}`,
-      token: `vapi_token_${Math.random().toString(36).substring(2, 12)}`,
-      rawResponse: {
-        id: simulatedCallId,
-        status: 'queued',
-        simulated: true,
-      },
-    };
+    throw new VoiceProviderNotConfiguredError(
+      'VAPI_API_KEY is not configured. Voice sessions are unavailable; use text mode instead.'
+    );
   }
 
   const requestBody: Record<string, unknown> = {

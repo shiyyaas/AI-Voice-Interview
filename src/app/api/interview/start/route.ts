@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
-import { initiateVapiCall } from '@/lib/interview/vapi-server';
+import { checkSessionAccess } from '@/lib/supabase/ownership';
+import {
+  initiateVapiCall,
+  VoiceProviderNotConfiguredError,
+} from '@/lib/interview/vapi-server';
 import {
   checkRateLimit,
   clientIdentifier,
@@ -11,6 +15,8 @@ import type {
   InitiateVapiSessionRequest,
   InitiateVapiSessionResponse,
 } from '@/lib/interview/types';
+
+const STARTABLE_STATUSES = new Set(['idle', 'connecting', 'active', 'interrupted']);
 
 export async function POST(req: NextRequest) {
   try {
@@ -35,6 +41,7 @@ export async function POST(req: NextRequest) {
       assistant_id,
       customer_phone_number,
       vapi_call_id,
+      guest_token,
     } = body;
 
     if (!session_id || typeof session_id !== 'string') {
@@ -49,8 +56,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const supabase = getSupabaseServerClient();
-
     const auth = await resolveRequestAuth(req);
     if (auth.invalidToken) {
       return NextResponse.json<InitiateVapiSessionResponse>(
@@ -64,10 +69,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. Fetch target session record
+    const supabase = getSupabaseServerClient(auth.token ?? undefined);
+
     const { data: session, error: sessionError } = await supabase
       .from('interview_sessions')
-      .select('id, config_id, session_status, vapi_call_id, started_at, user_id')
+      .select('id, config_id, session_status, vapi_call_id, started_at, user_id, guest_token_hash')
       .eq('id', session_id)
       .maybeSingle();
 
@@ -96,19 +102,31 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if ((session.user_id ?? null) !== (auth.userId ?? null)) {
+    const access = checkSessionAccess({
+      sessionUserId: session.user_id,
+      requesterUserId: auth.userId,
+      guestTokenHash: session.guest_token_hash,
+      guestToken: guest_token,
+    });
+    if (!access.ok) {
+      return NextResponse.json<InitiateVapiSessionResponse>(
+        { success: false, session_id, vapi_call_id: '', error: access.error },
+        { status: access.status }
+      );
+    }
+
+    if (!STARTABLE_STATUSES.has(session.session_status)) {
       return NextResponse.json<InitiateVapiSessionResponse>(
         {
           success: false,
           session_id,
           vapi_call_id: '',
-          error: 'You do not have access to this interview session.',
+          error: `Interview session cannot be started from status "${session.session_status}".`,
         },
-        { status: 403 }
+        { status: 409 }
       );
     }
 
-    // 2a. Browser-started call: attach the Vapi call id to the existing session.
     if (vapi_call_id) {
       if (typeof vapi_call_id !== 'string' || !vapi_call_id.trim()) {
         return NextResponse.json<InitiateVapiSessionResponse>(
@@ -156,7 +174,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2b. Resolve system prompt from request or from linked config
     let resolvedSystemPrompt = system_prompt;
     let resolvedAssistantId = assistant_id;
     const effectiveConfigId = config_id || session.config_id;
@@ -183,20 +200,35 @@ export async function POST(req: NextRequest) {
         'You are a professional technical interviewer conducting a mock interview. Ask one direct question at a time.';
     }
 
-    // 3. Initiate outbound handshake to Vapi with agent config structure
-    const vapiResult = await initiateVapiCall({
-      systemPrompt: resolvedSystemPrompt,
-      assistantId: resolvedAssistantId,
-      customerPhoneNumber: customer_phone_number,
-      metadata: {
-        sessionId: session_id,
-        configId: effectiveConfigId || null,
-      },
-    });
+    let vapiResult;
+    try {
+      vapiResult = await initiateVapiCall({
+        systemPrompt: resolvedSystemPrompt,
+        assistantId: resolvedAssistantId,
+        customerPhoneNumber: customer_phone_number,
+        metadata: {
+          sessionId: session_id,
+          configId: effectiveConfigId || null,
+        },
+      });
+    } catch (providerError) {
+      if (providerError instanceof VoiceProviderNotConfiguredError) {
+        return NextResponse.json<InitiateVapiSessionResponse>(
+          {
+            success: false,
+            session_id,
+            vapi_call_id: '',
+            provider: 'text',
+            error: 'Voice provider is not configured. Continue in text mode at /interview/text.',
+          },
+          { status: 503 }
+        );
+      }
+      throw providerError;
+    }
 
     const vapiCallId = vapiResult.callId;
 
-    // 4. Save resulting vapi_call_id back into interview_sessions record
     const { error: sessionUpdateError } = await supabase
       .from('interview_sessions')
       .update({
@@ -231,14 +263,14 @@ export async function POST(req: NextRequest) {
       },
       { status: 200 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[InterviewStartRoute] Error initiating Vapi session:', error);
     return NextResponse.json<InitiateVapiSessionResponse>(
       {
         success: false,
         session_id: '',
         vapi_call_id: '',
-        error: error.message || 'Internal server error initiating voice agent session.',
+        error: error instanceof Error ? error.message : 'Internal server error initiating voice agent session.',
       },
       { status: 500 }
     );

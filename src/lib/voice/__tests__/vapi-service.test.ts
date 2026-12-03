@@ -49,7 +49,7 @@ describe('VapiVoiceService State Flow', () => {
 
   it('transitions from idle to connecting and attaches listeners on start', async () => {
     const onStateChange = vi.fn();
-    const service = new VapiVoiceService({ assistantId: 'test-assistant' }, { onStateChange });
+    const service = new VapiVoiceService({ apiKey: 'test-key', assistantId: 'test-assistant' }, { onStateChange });
 
     const result = await service.start();
     expect(result.success).toBe(true);
@@ -85,9 +85,14 @@ describe('VapiVoiceService State Flow', () => {
     expect(onStateChange).toHaveBeenCalledWith('completed');
   });
 
+  it('throws a clear error when no public key is configured', () => {
+    const service = new VapiVoiceService({}, { onStateChange: vi.fn() });
+    expect(() => (service as any).initializeVapiInstance()).toThrow(/not configured/);
+  });
+
   it('destroys cleanly and removes all event listeners', () => {
     const onStateChange = vi.fn();
-    const service = new VapiVoiceService({}, { onStateChange });
+    const service = new VapiVoiceService({ apiKey: 'test-key' }, { onStateChange });
 
     (service as any).initializeVapiInstance();
     service.destroy();

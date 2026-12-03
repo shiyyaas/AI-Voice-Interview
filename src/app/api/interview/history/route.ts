@@ -4,12 +4,28 @@ import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { checkRateLimit, clientIdentifier, rateLimitHeaders } from '@/lib/rate-limit';
 import {
   extractCompetency,
+  extractDimensions,
   extractStringArray,
   type HistoryFeedback,
   type HistorySession,
 } from '@/lib/interview/history';
 
 export const dynamic = 'force-dynamic';
+
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 100;
+
+function parseLimit(value: string | null): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_LIMIT;
+  return Math.min(MAX_LIMIT, Math.floor(parsed));
+}
+
+function parseOffset(value: string | null): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.floor(parsed);
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -29,6 +45,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const url = new URL(req.url);
+    const limit = parseLimit(url.searchParams.get('limit'));
+    const offset = parseOffset(url.searchParams.get('offset'));
+
     const supabase = getSupabaseAnonClient(auth.token);
 
     const { data: sessionRows, error: sessionsError } = await supabase
@@ -38,7 +58,7 @@ export async function GET(req: NextRequest) {
       )
       .eq('user_id', auth.userId)
       .order('created_at', { ascending: false })
-      .limit(25);
+      .range(offset, offset + limit - 1);
 
     if (sessionsError) {
       console.error('[History API] Failed to load sessions:', sessionsError);
@@ -74,19 +94,28 @@ export async function GET(req: NextRequest) {
     if (sessionIds.length > 0) {
       const { data: feedbackRows } = await supabase
         .from('interview_feedback')
-        .select('*')
-        .in('session_id', sessionIds);
+        .select(
+          'session_id, overall_score, technical_score, communication_score, confidence_score, strengths, weaknesses, key_takeaways, detailed_critique, dimensions, improvements, model_version, interview_type, created_at'
+        )
+        .in('session_id', sessionIds)
+        .order('created_at', { ascending: true });
 
       for (const row of feedbackRows ?? []) {
-        const overall = row.overall_score ?? 0;
-        const technical = row.technical_score ?? overall;
-        const communication = row.communication_score ?? overall;
+        const overall = Number.isFinite(Number(row.overall_score)) ? Number(row.overall_score) : 0;
+        const technical = Number.isFinite(Number(row.technical_score))
+          ? Number(row.technical_score)
+          : overall;
+        const communication = Number.isFinite(Number(row.communication_score))
+          ? Number(row.communication_score)
+          : overall;
 
         feedbackBySession.set(row.session_id, {
           overallScore: overall,
           technicalScore: technical,
           communicationScore: communication,
-          confidenceScore: row.confidence_score ?? overall,
+          confidenceScore: Number.isFinite(Number(row.confidence_score))
+            ? Number(row.confidence_score)
+            : overall,
           strengths: extractStringArray(row.strengths),
           weaknesses: extractStringArray(row.weaknesses),
           suggestedExercises: extractStringArray(
@@ -100,6 +129,10 @@ export async function GET(req: NextRequest) {
             problemSolving: overall,
             codeQuality: technical,
           }),
+          dimensions: extractDimensions(row.dimensions),
+          improvements: extractStringArray(row.improvements),
+          modelVersion: row.model_version ?? undefined,
+          interviewType: row.interview_type ?? undefined,
         });
       }
     }
@@ -118,7 +151,15 @@ export async function GET(req: NextRequest) {
       feedback: feedbackBySession.get(session.id) ?? null,
     }));
 
-    return NextResponse.json({ success: true, sessions: result });
+    return NextResponse.json({
+      success: true,
+      sessions: result,
+      pagination: {
+        limit,
+        offset,
+        hasMore: sessions.length === limit,
+      },
+    });
   } catch (error: unknown) {
     console.error('[History API] Unhandled error:', error);
     return NextResponse.json(

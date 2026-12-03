@@ -17,6 +17,7 @@ import type {
   VoiceEngineConfig,
 } from '@/lib/voice/types';
 import { VapiVoiceService } from '@/lib/voice/vapi-service';
+import { mergeTranscriptMessage } from '@/lib/voice/messages';
 import { requestMicrophoneAccess } from '@/lib/voice/microphone';
 
 export interface VoiceEngineContextValue {
@@ -32,6 +33,7 @@ export interface VoiceEngineContextValue {
     assistantOverrides?: Record<string, unknown>;
     sessionId?: string;
     authToken?: string;
+    guestToken?: string;
   }) => Promise<boolean>;
   endSession: () => Promise<void>;
   interruptSession: () => void;
@@ -73,6 +75,7 @@ export function VoiceEngineProvider({
   const initialConfigRef = useRef<VoiceEngineConfig>(initialConfig);
   const activeSessionIdRef = useRef<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
+  const guestTokenRef = useRef<string | null>(null);
 
   const linkCallToSession = useCallback((vapiCallId: string) => {
     const sessionId = activeSessionIdRef.current;
@@ -86,7 +89,11 @@ export function VoiceEngineProvider({
     void fetch('/api/interview/start', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ session_id: sessionId, vapi_call_id: vapiCallId }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        vapi_call_id: vapiCallId,
+        guest_token: guestTokenRef.current ?? undefined,
+      }),
     })
       .then(async (res) => {
         if (!res.ok) {
@@ -107,16 +114,7 @@ export function VoiceEngineProvider({
           setConnectionState(newState);
         },
         onMessage: (message) => {
-          setMessages((prev) => {
-            if (message.isPartial) {
-              // Replace previous partial message from same role if exists
-              const last = prev[prev.length - 1];
-              if (last && last.role === message.role && last.isPartial) {
-                return [...prev.slice(0, -1), message];
-              }
-            }
-            return [...prev, message];
-          });
+          setMessages((prev) => mergeTranscriptMessage(prev, message));
         },
         onVolumeChange: (vol) => {
           setVolume(vol);
@@ -165,13 +163,16 @@ export function VoiceEngineProvider({
       assistantOverrides?: Record<string, unknown>;
       sessionId?: string;
       authToken?: string;
+      guestToken?: string;
     }): Promise<boolean> => {
       setError(null);
       setCallId(null);
+      setMessages([]);
       if (!serviceRef.current) return false;
 
       activeSessionIdRef.current = config?.sessionId ?? null;
       authTokenRef.current = config?.authToken ?? null;
+      guestTokenRef.current = config?.guestToken ?? null;
 
       const result = await serviceRef.current.start({
         assistantId: config?.assistantId,
@@ -180,9 +181,8 @@ export function VoiceEngineProvider({
       setMicrophoneStatus(result.microphoneStatus);
 
       if (!result.success) {
-        if (result.microphoneStatus.errorMessage) {
-          setError(new Error(result.microphoneStatus.errorMessage));
-        }
+        const message = result.error || result.microphoneStatus.errorMessage;
+        if (message) setError(new Error(message));
         return false;
       }
       return true;
@@ -220,6 +220,7 @@ export function VoiceEngineProvider({
     serviceRef.current?.reset();
     activeSessionIdRef.current = null;
     authTokenRef.current = null;
+    guestTokenRef.current = null;
     setConnectionState('idle');
     setMessages([]);
     setVolume(0);

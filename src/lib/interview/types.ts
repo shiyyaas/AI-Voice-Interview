@@ -9,6 +9,7 @@ export interface CreateInterviewConfigRequest {
   session_id?: string;
   interview_type?: InterviewType;
   duration_minutes?: number;
+  guest_token?: string;
 }
 
 export interface CreateInterviewConfigResponse {
@@ -17,6 +18,9 @@ export interface CreateInterviewConfigResponse {
   session_id?: string;
   system_prompt: string;
   assistant_id?: string | null;
+  guest_token?: string | null;
+  duration_minutes?: number;
+  question_count?: number;
   error?: string;
 }
 
@@ -31,6 +35,7 @@ export interface InitiateVapiSessionRequest {
    * attaching the Vapi call id to the interview session.
    */
   vapi_call_id?: string;
+  guest_token?: string;
 }
 
 export interface InitiateVapiSessionResponse {
@@ -40,6 +45,7 @@ export interface InitiateVapiSessionResponse {
   web_call_url?: string | null;
   token?: string | null;
   assistant_id?: string | null;
+  provider?: 'vapi' | 'text';
   error?: string;
 }
 

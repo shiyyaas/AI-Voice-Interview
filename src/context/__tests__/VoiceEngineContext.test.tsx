@@ -65,7 +65,7 @@ describe('VoiceEngineProvider lifecycle', () => {
 
     await act(async () => {
       root.render(
-        React.createElement(VoiceEngineProvider, null,
+        React.createElement(VoiceEngineProvider, { initialConfig: { apiKey: 'test-key' } } as any,
           React.createElement(Probe, { onReady: (fn) => { start = fn; } })
         )
       );
@@ -85,7 +85,7 @@ describe('VoiceEngineProvider lifecycle', () => {
 
     await act(async () => {
       root.render(
-        React.createElement(VoiceEngineProvider, null,
+        React.createElement(VoiceEngineProvider, { initialConfig: { apiKey: 'test-key' } } as any,
           React.createElement(Probe, { onReady: (fn) => { start = fn; } })
         )
       );

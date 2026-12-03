@@ -8,6 +8,7 @@ export interface ScoreDataPoint {
   date: string;
   roleTitle: string;
   overallScore: number;
+  canonicalOverall?: number;
   technicalScore?: number;
   communicationScore?: number;
 }
@@ -15,12 +16,19 @@ export interface ScoreDataPoint {
 interface ScoreProgressionChartProps {
   data: ScoreDataPoint[];
   height?: number;
+  scale?: 'legacy' | 'canonical';
 }
 
 export function ScoreProgressionChart({
   data,
   height = 240,
+  scale = 'legacy',
 }: ScoreProgressionChartProps) {
+  const isCanonical = scale === 'canonical';
+  const valueFor = (point: ScoreDataPoint) =>
+    isCanonical ? point.canonicalOverall ?? point.overallScore / 20 : point.overallScore;
+  const valueSuffix = isCanonical ? ' / 5' : '%';
+  const tickValues = isCanonical ? [1, 2, 3, 4, 5] : [0, 25, 50, 75, 100];
   const [hoveredPoint, setHoveredPoint] = useState<ScoreDataPoint | null>(null);
   const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
 
@@ -46,8 +54,8 @@ export function ScoreProgressionChart({
   const effectiveWidth = width - paddingX * 2;
   const effectiveHeight = height - paddingY * 2;
 
-  const minScore = 0;
-  const maxScore = 100;
+  const minScore = isCanonical ? 1 : 0;
+  const maxScore = isCanonical ? 5 : 100;
 
   const points = data.map((d, index) => {
     const x =
@@ -57,7 +65,7 @@ export function ScoreProgressionChart({
     const y =
       paddingY +
       effectiveHeight -
-      ((d.overallScore - minScore) / (maxScore - minScore)) * effectiveHeight;
+      ((valueFor(d) - minScore) / (maxScore - minScore)) * effectiveHeight;
     return { x, y, data: d };
   });
 
@@ -81,7 +89,7 @@ export function ScoreProgressionChart({
         className="w-full h-auto overflow-visible"
         style={{ maxHeight: height }}
       >
-        {[0, 25, 50, 75, 100].map((score) => {
+        {tickValues.map((score) => {
           const y =
             paddingY +
             effectiveHeight -
@@ -187,7 +195,7 @@ export function ScoreProgressionChart({
           <div className="flex items-center space-x-2 text-[#4b4b4b] font-medium">
             <span>Overall Score:</span>
             <span className="font-extrabold text-[#58cc02] text-sm">
-              {hoveredPoint.overallScore}%
+              {valueFor(hoveredPoint)}{valueSuffix}
             </span>
           </div>
           <div className="text-[10px] text-[#777777] font-semibold mt-0.5">

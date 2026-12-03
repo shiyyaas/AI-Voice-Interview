@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useState, useEffect, useRef, useCallback } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Navbar } from '@/components/ui/Navbar';
@@ -12,10 +12,11 @@ import { TranscriptFeed } from '@/components/interview/TranscriptFeed';
 import { SessionReviewDrawer } from '@/components/interview/SessionReviewDrawer';
 import { useVoiceEngine } from '@/context/VoiceEngineContext';
 import { useAuth } from '@/context/AuthContext';
-import { getInterviewBlueprint } from '@/lib/interview/blueprints';
-import type { StoredGuestSession } from '@/lib/interview/history';
+import { DEFAULT_BLUEPRINT_ID, getInterviewBlueprint } from '@/lib/interview/blueprints';
+import { saveGuestSession } from '@/lib/interview/guest-storage';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
+import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
 import { PhoneOff, Play, RefreshCw, AlertTriangle, ArrowLeft, Award, Sparkles, Mic, MicOff } from 'lucide-react';
 
 function createUuid(): string {
@@ -31,7 +32,7 @@ function createUuid(): string {
 
 function GuestInterviewContent() {
   const searchParams = useSearchParams();
-  const blueprint = searchParams.get('blueprint') || 'fullstack-senior';
+  const blueprint = searchParams.get('blueprint') || DEFAULT_BLUEPRINT_ID;
   const { accessToken } = useAuth();
 
   const {
@@ -52,14 +53,42 @@ function GuestInterviewContent() {
 
   const blueprintConfig = getInterviewBlueprint(blueprint);
 
+  const interviewConfig = useMemo(() => {
+    const durationParam = Number(searchParams.get('duration'));
+    const questionsParam = Number(searchParams.get('questions'));
+    return {
+      roleTitle: searchParams.get('role') || blueprintConfig.title,
+      experienceLevel: (searchParams.get('experience') || blueprintConfig.experienceLevel) as ExperienceLevel,
+      interviewType: (searchParams.get('type') || blueprintConfig.interviewType) as InterviewType,
+      duration:
+        Number.isInteger(durationParam) && durationParam >= 1 && durationParam <= 120
+          ? durationParam
+          : blueprintConfig.duration,
+      questionCount:
+        Number.isInteger(questionsParam) && questionsParam >= 6 && questionsParam <= 10
+          ? questionsParam
+          : blueprintConfig.questionCount,
+      skills: blueprintConfig.skills,
+    };
+  }, [blueprintConfig, searchParams]);
+
+  const textModeHref = `/interview/text?role=${encodeURIComponent(interviewConfig.roleTitle)}&experience=${interviewConfig.experienceLevel}&type=${interviewConfig.interviewType}`;
+
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isPreparing, setIsPreparing] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [reviewPortfolio, setReviewPortfolio] = useState<PortfolioExportData | null>(null);
   const [isReviewOpen, setIsReviewOpen] = useState(false);
+  const [evaluationError, setEvaluationError] = useState<string | null>(null);
+  const [noSpeechCaptured, setNoSpeechCaptured] = useState(false);
+  const [evaluationPersisted, setEvaluationPersisted] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(true);
+
   const hasEvaluatedRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
+  const sessionPersistedRef = useRef(false);
   const sessionAuthTokenRef = useRef<string | null>(null);
+  const guestTokenRef = useRef<string | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -76,94 +105,101 @@ function GuestInterviewContent() {
   }, [connectionState]);
 
   const triggerAutoEvaluation = useCallback(async () => {
-    const activeSessionId = sessionIdRef.current;
-    if (!activeSessionId) return;
+    if (isEvaluating) return;
+
+    const finalMessages = messagesRef.current.filter(
+      (message) => !message.isPartial && message.content.trim()
+    );
+    const candidateMessages = finalMessages.filter((message) => message.role === 'user');
+
+    if (candidateMessages.length === 0) {
+      setNoSpeechCaptured(true);
+      setEvaluationError('No speech was captured, so this interview was not evaluated.');
+      setReviewPortfolio(null);
+      return;
+    }
 
     setIsEvaluating(true);
-    const roleTitle = blueprintConfig.title;
-    const transcript =
-      messagesRef.current.length > 0
-        ? messagesRef.current
-        : [
-            {
-              role: 'assistant',
-              content: `Welcome to your mock interview for ${roleTitle}. Can you discuss your approach to system reliability and error boundaries?`,
-            },
-            {
-              role: 'user',
-              content:
-                'I implement circuit breakers, comprehensive structured telemetry, and automated retry policies with exponential backoff and jitter.',
-            },
-          ];
+    setEvaluationError(null);
+    setNoSpeechCaptured(false);
+
+    const activeSessionId = sessionPersistedRef.current ? sessionIdRef.current : null;
+    const currentAccessToken = accessToken ?? null;
+    sessionAuthTokenRef.current = currentAccessToken;
 
     try {
       const res = await fetch('/api/interview/evaluate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(sessionAuthTokenRef.current
-            ? { Authorization: `Bearer ${sessionAuthTokenRef.current}` }
-            : {}),
+          ...(currentAccessToken ? { Authorization: `Bearer ${currentAccessToken}` } : {}),
         },
         body: JSON.stringify({
-          sessionId: activeSessionId,
-          transcript,
-          roleTitle,
+          ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+          transcript: finalMessages,
+          roleTitle: interviewConfig.roleTitle,
+          ...(guestTokenRef.current ? { guestToken: guestTokenRef.current } : {}),
         }),
       });
 
       const data = await res.json();
-      if (data.success && data.evaluation) {
-        const evaluation: EvaluationPayload = data.evaluation;
-        const portfolio: PortfolioExportData = {
-          sessionId: activeSessionId,
-          roleTitle,
-          candidateType: 'Guest Candidate',
-          date: 'Just now',
-          durationSeconds: elapsedSeconds || undefined,
-          evaluation,
-          transcript: messagesRef.current.length > 0 ? messagesRef.current : 'Demonstration voice exchange evaluated.',
-        };
+      if (!res.ok || !data.success || !data.evaluation) {
+        setEvaluationError(data.error || 'Evaluation failed. Please retry.');
+        return;
+      }
 
-        setReviewPortfolio(portfolio);
-        setIsReviewOpen(true);
+      const evaluation: EvaluationPayload = data.evaluation;
+      setEvaluationPersisted(Boolean(data.persisted));
 
+      const portfolio: PortfolioExportData = {
+        sessionId: activeSessionId || 'local-session',
+        roleTitle: interviewConfig.roleTitle,
+        candidateType: currentAccessToken ? 'Registered Candidate' : 'Guest Candidate',
+        date: 'Just now',
+        durationSeconds: elapsedSeconds || undefined,
+        evaluation,
+        transcript: finalMessages,
+      };
+
+      setReviewPortfolio(portfolio);
+      setIsReviewOpen(true);
+
+      if (!currentAccessToken) {
         try {
-          const stored = localStorage.getItem('vocalprep_guest_sessions');
-          const prevList = stored ? JSON.parse(stored) : [];
-          const newEntry: StoredGuestSession = {
-            sessionId: activeSessionId,
-            roleTitle,
+          saveGuestSession({
+            sessionId: portfolio.sessionId,
+            roleTitle: interviewConfig.roleTitle,
             date: new Date().toISOString(),
             overallScore: evaluation.overall_score,
             technicalScore: evaluation.technical_score,
             communicationScore: evaluation.communication_score,
             evaluation,
-            transcript: messagesRef.current.length > 0 ? messagesRef.current : transcript,
+            transcript: finalMessages,
             durationSeconds: elapsedSeconds || undefined,
             candidateType: 'Guest Candidate',
-          };
-          localStorage.setItem(
-            'vocalprep_guest_sessions',
-            JSON.stringify([newEntry, ...(Array.isArray(prevList) ? prevList : [])].slice(0, 10))
-          );
+          });
         } catch {
-          // ignore
+          // Local history is best-effort.
         }
       }
     } catch (err) {
-      console.error('[Guest Interview] Failed auto-evaluation:', err);
+      setEvaluationError(err instanceof Error ? err.message : 'Evaluation failed. Please retry.');
     } finally {
       setIsEvaluating(false);
     }
-  }, [blueprintConfig.title, elapsedSeconds]);
+  }, [accessToken, elapsedSeconds, interviewConfig.roleTitle, isEvaluating]);
 
   useEffect(() => {
     if (connectionState === 'completed' && !hasEvaluatedRef.current) {
       hasEvaluatedRef.current = true;
-      triggerAutoEvaluation();
+      void triggerAutoEvaluation();
     }
   }, [connectionState, triggerAutoEvaluation]);
+
+  const handleRetryEvaluation = () => {
+    hasEvaluatedRef.current = true;
+    void triggerAutoEvaluation();
+  };
 
   const formatTimer = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -174,13 +210,17 @@ function GuestInterviewContent() {
   const handleStartInterview = async () => {
     hasEvaluatedRef.current = false;
     sessionAuthTokenRef.current = accessToken ?? null;
+    guestTokenRef.current = null;
+    sessionPersistedRef.current = false;
     setElapsedSeconds(0);
     setReviewPortfolio(null);
     setIsReviewOpen(false);
+    setIsEvaluating(false);
+    setEvaluationError(null);
+    setNoSpeechCaptured(false);
+    setEvaluationPersisted(false);
     setIsPreparing(true);
-
-    let activeSessionId: string | null = null;
-    let systemPrompt: string | undefined;
+    resetSession();
 
     try {
       const res = await fetch('/api/interview/create', {
@@ -190,55 +230,56 @@ function GuestInterviewContent() {
           ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         },
         body: JSON.stringify({
-          job_role: blueprintConfig.title,
-          experience_level: blueprintConfig.experienceLevel,
-          tech_stack: blueprintConfig.skills,
-          question_count: blueprintConfig.questionCount,
-          interview_type: blueprintConfig.interviewType,
-          duration_minutes: blueprintConfig.duration,
+          job_role: interviewConfig.roleTitle,
+          experience_level: interviewConfig.experienceLevel,
+          tech_stack: interviewConfig.skills,
+          question_count: interviewConfig.questionCount,
+          interview_type: interviewConfig.interviewType,
+          duration_minutes: interviewConfig.duration,
         }),
       });
       const data = await res.json();
 
-      if (data.success && data.session_id) {
-        activeSessionId = data.session_id;
-        systemPrompt = data.system_prompt;
-      } else {
-        console.warn('[Guest Interview] Could not create interview session:', data.error);
+      if (!res.ok || !data.success || !data.session_id) {
+        setEvaluationError(data.error || 'Could not create the interview session. Please retry.');
+        return;
+      }
+
+      sessionIdRef.current = data.session_id;
+      sessionPersistedRef.current = true;
+      guestTokenRef.current = typeof data.guest_token === 'string' ? data.guest_token : null;
+
+      const assistantOverrides: Record<string, unknown> = {
+        variableValues: {
+          role: interviewConfig.roleTitle,
+          candidateType: 'Guest',
+        },
+      };
+
+      if (data.system_prompt) {
+        assistantOverrides.model = {
+          provider: 'google',
+          model: 'gemini-2.5-flash',
+          messages: [{ role: 'system', content: data.system_prompt }],
+          temperature: 0.3,
+        };
+      }
+
+      const started = await startSession({
+        assistantOverrides,
+        sessionId: data.session_id,
+        authToken: sessionAuthTokenRef.current ?? undefined,
+        guestToken: guestTokenRef.current ?? undefined,
+      });
+
+      if (!started) {
+        setEvaluationError('Voice could not start. Continue in text mode instead.');
       }
     } catch (err) {
-      console.warn('[Guest Interview] Could not create interview session:', err);
+      setEvaluationError(err instanceof Error ? err.message : 'Could not start the interview.');
+    } finally {
+      setIsPreparing(false);
     }
-
-    // Keep the interview usable even if persistence is unavailable.
-    if (!activeSessionId) {
-      activeSessionId = createUuid();
-    }
-
-    sessionIdRef.current = activeSessionId;
-
-    const assistantOverrides: Record<string, unknown> = {
-      variableValues: {
-        role: blueprintConfig.title,
-        candidateType: 'Guest',
-      },
-    };
-
-    if (systemPrompt) {
-      assistantOverrides.model = {
-        provider: 'google',
-        model: 'gemini-2.5-flash',
-        messages: [{ role: 'system', content: systemPrompt }],
-        temperature: 0.3,
-      };
-    }
-
-    await startSession({
-      assistantOverrides,
-      sessionId: activeSessionId,
-      authToken: sessionAuthTokenRef.current ?? undefined,
-    });
-    setIsPreparing(false);
   };
 
   const handleManualReset = () => {
@@ -247,7 +288,12 @@ function GuestInterviewContent() {
     setReviewPortfolio(null);
     setIsReviewOpen(false);
     setIsEvaluating(false);
+    setEvaluationError(null);
+    setNoSpeechCaptured(false);
+    setEvaluationPersisted(false);
     sessionIdRef.current = null;
+    sessionPersistedRef.current = false;
+    guestTokenRef.current = null;
     resetSession();
   };
 
@@ -255,7 +301,7 @@ function GuestInterviewContent() {
     <div className="min-h-screen flex flex-col bg-white">
       <Navbar isGuest={true} />
 
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col">
+      <main id="main-content" className="flex-1 max-w-[1200px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-6 mb-6 border-b-2 border-[#e5e5e5] gap-4">
           <div className="flex items-center space-x-3">
             <Link href="/dashboard">
@@ -269,8 +315,11 @@ function GuestInterviewContent() {
                 Active Track
               </div>
               <h2 className="text-lg font-extrabold text-[#042c60]">
-                {blueprintConfig.title}
+                {interviewConfig.roleTitle}
               </h2>
+              <p className="text-[11px] font-bold text-[#777777] uppercase tracking-[0.053em]">
+                {interviewConfig.duration} min • {interviewConfig.interviewType} • {interviewConfig.questionCount} questions
+              </p>
             </div>
           </div>
 
@@ -305,6 +354,27 @@ function GuestInterviewContent() {
             >
               Reset
             </Button>
+          </div>
+        )}
+
+        {(evaluationError || noSpeechCaptured) && (
+          <div className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs font-bold text-[#d93838]">
+            <div className="flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{evaluationError}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {!noSpeechCaptured && (
+                <Button size="sm" variant="ghost" onClick={handleRetryEvaluation}>
+                  Retry evaluation
+                </Button>
+              )}
+              <Link href={textModeHref}>
+                <Button size="sm" variant="secondary">
+                  Continue in text mode
+                </Button>
+              </Link>
+            </div>
           </div>
         )}
 
@@ -378,14 +448,38 @@ function GuestInterviewContent() {
                   <div className="p-4 rounded-[12px] bg-[#f7fff0] border-2 border-[#a5ed6e] text-center">
                     <p className="text-xs font-extrabold text-[#042c60] uppercase tracking-[0.053em] flex items-center justify-center space-x-1.5">
                       <Sparkles className="w-4 h-4 text-[#58cc02]" />
-                      <span>{isEvaluating ? 'Evaluating Transcript with AI...' : 'Session Complete & Evaluated!'}</span>
+                      <span>
+                        {isEvaluating
+                          ? 'Evaluating Transcript with AI...'
+                          : noSpeechCaptured
+                            ? 'No speech captured'
+                            : evaluationError
+                              ? 'Evaluation needs attention'
+                              : 'Session Complete & Evaluated!'}
+                      </span>
                     </p>
                     <p className="text-xs text-[#4b4b4b] mt-1">
                       {isEvaluating
-                        ? 'Gemini 2.5 Flash is generating your multi-axis competency scorecard.'
-                        : 'Your performance evaluation and exportable portfolio are ready.'}
+                        ? 'Gemini 2.5 Flash is generating your evidence-grounded scorecard.'
+                        : noSpeechCaptured
+                          ? 'No candidate speech was captured, so no score was produced.'
+                          : evaluationError
+                            ? evaluationError
+                            : 'Your performance evaluation and exportable portfolio are ready.'}
                     </p>
                   </div>
+
+                  {!evaluationPersisted && reviewPortfolio && !accessToken && (
+                    <p className="text-[11px] text-[#777777] text-center font-medium">
+                      This evaluation is shown locally and is not saved to an account.
+                    </p>
+                  )}
+
+                  {evaluationError && !noSpeechCaptured && (
+                    <Button variant="secondary" fullWidth size="md" onClick={handleRetryEvaluation}>
+                      Retry evaluation
+                    </Button>
+                  )}
 
                   {reviewPortfolio && (
                     <Button
@@ -421,12 +515,28 @@ function GuestInterviewContent() {
               <h3 className="text-sm font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
                 Live Audio Transcript
               </h3>
-              <span className="text-xs font-bold text-[#58cc02] uppercase tracking-[0.053em]">
-                {messages.length} exchanges
-              </span>
+              <div className="flex items-center space-x-3">
+                <span className="text-xs font-bold text-[#58cc02] uppercase tracking-[0.053em]">
+                  {messages.length} exchanges
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowTranscript((prev) => !prev)}
+                  aria-pressed={showTranscript}
+                  className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#1cb0f6] border-2 border-[#1cb0f6] rounded-[12px] px-2 py-1"
+                >
+                  {showTranscript ? 'Hide captions' : 'Show captions'}
+                </button>
+              </div>
             </div>
 
-            <TranscriptFeed messages={messages} className="flex-1 min-h-[300px]" />
+            {showTranscript ? (
+              <TranscriptFeed messages={messages} className="flex-1 min-h-[300px]" />
+            ) : (
+              <div className="p-6 text-center text-sm font-bold text-[#777777] border-2 border-dashed border-[#e5e5e5] rounded-[12px]">
+                Captions hidden. Use the toggle to show the live transcript.
+              </div>
+            )}
           </div>
         </div>
       </main>
