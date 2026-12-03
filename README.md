@@ -6,7 +6,9 @@ backed by a verbatim quote from the transcript.
 
 The product specification lives in [PRODUCT.md](./PRODUCT.md). The implementation plan and
 defect register live in [PLAN.md](./PLAN.md). Architecture decisions are recorded in
-[docs/adr](./docs/adr).
+[docs/adr](./docs/adr), with the current system overview in
+[docs/architecture.md](./docs/architecture.md) and the study write-up template in
+[docs/results-template.md](./docs/results-template.md).
 
 ## Stack
 
@@ -87,6 +89,8 @@ npm run build    # production build (includes type checking)
 npm run start    # serve the production build
 npm test         # Vitest unit tests
 npm run lint     # ESLint via next lint
+npm run study    # 20 fixed answers x 10 runs -> study-output/
+npm run agreement # Cohen's kappa / ICC against human ratings
 ```
 
 ## API routes
@@ -100,7 +104,11 @@ npm run lint     # ESLint via next lint
 | `POST /api/interviews/:id/evaluate` | Evaluate with optional repeated `runs` |
 | `GET /api/interviews/:id/feedback` | Feedback plus evaluation runs |
 | `DELETE /api/interviews/:id` | Delete a session, transcript, and feedback |
-| `GET /api/analytics/summary` | Per-dimension averages, weakest dimension, trend |
+| `GET /api/interviews/:id/resume` | Saved transcript and resume descriptor |
+| `POST /api/interviews/:id/telemetry` | Persist voice latency metrics |
+| `POST /api/interviews/:id/share` | Create an expiring signed share link |
+| `GET /api/analytics/summary` | Dimension averages, completion, schema validity, evidence coverage, latency |
+| `GET /share/:token` | Public read-only scorecard |
 | `POST /api/voice/session` | Provider descriptor and public token (no secrets) |
 | `POST /api/interview/create` | Legacy alias for interview creation |
 | `POST /api/interview/start` | Link a browser-started call or start a server call |
@@ -118,3 +126,9 @@ npm run lint     # ESLint via next lint
   the shared secret does not match, and verifies HMAC signatures when present.
 - Migrations are written but not executed by the test suite; run them against Supabase.
 - Voice and Gemini integration tests require real credentials and are out of scope for CI.
+- `SHARE_TOKEN_SECRET` must be set before share links can be created. Rotate it to revoke
+  existing links.
+- Cost caps are configured with `MAX_TRANSCRIPT_CHARS`, `MAX_EVALUATION_RUNS`,
+  `MAX_INTERVIEW_MINUTES`, `MAX_QUESTION_COUNT`, and `MAX_LLM_TOKENS_PER_SESSION`.
+- Adaptive probing and silence handling are implemented for the text controller and the
+  Vapi adapter; Gemini Live remains a future adapter behind the same `VoiceProvider` contract.

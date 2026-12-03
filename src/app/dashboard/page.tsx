@@ -28,10 +28,19 @@ import {
   type HistorySession,
   type StoredGuestSession,
 } from '@/lib/interview/history';
-import { loadGuestSessions } from '@/lib/interview/guest-storage';
+import { loadGuestSessions, removeGuestSession } from '@/lib/interview/guest-storage';
 import { DIMENSION_NAMES, dimensionLabel, weightedOverallScore } from '@/lib/evaluation/dimensions';
 import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
+
+interface AnalyticsSummary {
+  totalSessions: number;
+  completedSessions: number;
+  completionRate: number;
+  schemaValidity: number;
+  evidenceCoverage: number;
+  latency?: { count: number; averageMs: number; medianMs: number; p95Ms: number };
+}
 import {
   Clock,
   Sparkles,
@@ -65,10 +74,34 @@ export default function DashboardPage() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [selectedReviewSession, setSelectedReviewSession] = useState<PortfolioExportData | null>(null);
   const [isReviewOpen, setIsReviewOpen] = useState(false);
+  const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummary | null>(null);
 
   useEffect(() => {
     setGuestRecords(loadGuestSessions());
   }, []);
+
+  useEffect(() => {
+    if (!user || !accessToken) {
+      setAnalyticsSummary(null);
+      return;
+    }
+    let active = true;
+    fetch('/api/analytics/summary', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (res.ok && data.success) {
+          if (active) setAnalyticsSummary(data as AnalyticsSummary);
+        }
+      })
+      .catch(() => {
+        if (active) setAnalyticsSummary(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user, accessToken]);
 
   useEffect(() => {
     if (!user || !accessToken) {
@@ -188,6 +221,22 @@ export default function DashboardPage() {
     }
   };
 
+  const localGuestMetrics = useMemo<AnalyticsSummary>(() => {
+    const dimensions = guestRecords.flatMap((record) => record.evaluation?.dimensions ?? []);
+    const valid = guestRecords.filter(
+      (record) => (record.evaluation?.dimensions?.length ?? 0) === 5
+    ).length;
+    const evidence = dimensions.filter((dimension) => dimension.evidence?.trim()).length;
+    return {
+      totalSessions: guestRecords.length,
+      completedSessions: guestRecords.length,
+      completionRate: guestRecords.length > 0 ? 1 : 0,
+      schemaValidity: guestRecords.length > 0 ? valid / guestRecords.length : 0,
+      evidenceCoverage: dimensions.length > 0 ? evidence / dimensions.length : 0,
+      latency: { count: 0, averageMs: 0, medianMs: 0, p95Ms: 0 },
+    };
+  }, [guestRecords]);
+  const platformMetrics = user ? analyticsSummary : localGuestMetrics;
   const isLoading = authLoading || isHistoryLoading;
 
   const selectBlueprint = (roleId: string) => {
@@ -396,6 +445,59 @@ export default function DashboardPage() {
               </div>
             )}
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="p-5 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-1">
+                <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
+                  Completion Rate
+                </div>
+                <div className="text-2xl font-extrabold text-[#042c60]">
+                  {platformMetrics ? `${Math.round(platformMetrics.completionRate * 100)}%` : '—'}
+                </div>
+                <div className="text-[11px] text-[#58cc02] font-bold">
+                  {platformMetrics
+                    ? `${platformMetrics.completedSessions} of ${platformMetrics.totalSessions} sessions`
+                    : 'Sign in to load platform metrics'}
+                </div>
+              </div>
+              <div className="p-5 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-1">
+                <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
+                  Schema Validity
+                </div>
+                <div className="text-2xl font-extrabold text-[#042c60]">
+                  {platformMetrics ? `${Math.round(platformMetrics.schemaValidity * 100)}%` : '—'}
+                </div>
+                <div className="text-[11px] text-[#1cb0f6] font-bold">
+                  Five canonical dimensions present
+                </div>
+              </div>
+              <div className="p-5 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-1">
+                <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
+                  Evidence Coverage
+                </div>
+                <div className="text-2xl font-extrabold text-[#042c60]">
+                  {platformMetrics ? `${Math.round(platformMetrics.evidenceCoverage * 100)}%` : '—'}
+                </div>
+                <div className="text-[11px] text-[#ff9600] font-bold">
+                  Dimensions with a verbatim quote
+                </div>
+              </div>
+              <div className="p-5 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-1">
+                <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
+                  Avg Time to First Audio
+                </div>
+                <div className="text-2xl font-extrabold text-[#042c60]">
+                  {platformMetrics?.latency && platformMetrics.latency.count > 0
+                    ? `${(platformMetrics.latency.averageMs / 1000).toFixed(2)}s`
+                    : '—'}
+                </div>
+                <div className="text-[11px] text-[#777777] font-bold">
+                  {platformMetrics?.latency && platformMetrics.latency.count > 0
+                    ? `${platformMetrics.latency.count} samples`
+                    : 'No voice latency samples yet'}
+                </div>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div className="p-5 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-1">
                 <div className="text-xs font-bold text-[#777777] uppercase tracking-[0.053em]">
@@ -565,6 +667,37 @@ export default function DashboardPage() {
           isOpen={isReviewOpen}
           onClose={() => setIsReviewOpen(false)}
           portfolioData={selectedReviewSession}
+          onDelete={async () => {
+            const sessionId = selectedReviewSession.sessionId;
+            if (user && accessToken) {
+              const res = await fetch(`/api/interviews/${sessionId}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${accessToken}` },
+              });
+              if (!res.ok) return;
+              setHistorySessions((prev) => prev.filter((session) => session.id !== sessionId));
+            } else {
+              removeGuestSession(sessionId);
+              setGuestRecords(loadGuestSessions());
+            }
+            setSelectedReviewSession(null);
+          }}
+          onCreateShareLink={
+            user && accessToken
+              ? async () => {
+                  const res = await fetch(`/api/interviews/${selectedReviewSession.sessionId}/share`, {
+                    method: 'POST',
+                    headers: {
+                      Authorization: `Bearer ${accessToken}`,
+                      'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({}),
+                  });
+                  const data = await res.json();
+                  return res.ok && typeof data.url === 'string' ? data.url : null;
+                }
+              : undefined
+          }
         />
       )}
     </div>

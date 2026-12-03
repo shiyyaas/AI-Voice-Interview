@@ -2,14 +2,16 @@
 
 import React, { Suspense, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Navbar } from '@/components/ui/Navbar';
 import { Button } from '@/components/ui/Button';
 import { SessionReviewDrawer } from '@/components/interview/SessionReviewDrawer';
 import { useAuth } from '@/context/AuthContext';
 import { getInterviewBlueprint } from '@/lib/interview/blueprints';
 import { defaultTechStackForRole } from '@/lib/interview/roles';
+import { assessAnswer, buildProbePrompt } from '@/lib/interview/adaptive';
 import { saveGuestSession } from '@/lib/interview/guest-storage';
+import { hasConsent } from '@/lib/consent/consent';
 import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
@@ -50,6 +52,7 @@ function buildQuestions(roleTitle: string, interviewType: InterviewType, skills:
 
 function TextInterviewContent() {
   const searchParams = useSearchParams();
+  const router = useRouter();
   const { accessToken } = useAuth();
   const blueprint = getInterviewBlueprint(searchParams.get('blueprint'));
   const roleTitle = searchParams.get('role') || blueprint.title;
@@ -68,6 +71,8 @@ function TextInterviewContent() {
   const [guestToken, setGuestToken] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<VoiceMessage[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [activePrompt, setActivePrompt] = useState('');
+  const [probeUsedFor, setProbeUsedFor] = useState<number | null>(null);
   const [answer, setAnswer] = useState('');
   const [isStarted, setIsStarted] = useState(false);
   const [isPreparing, setIsPreparing] = useState(false);
@@ -77,10 +82,16 @@ function TextInterviewContent() {
   const [isReviewOpen, setIsReviewOpen] = useState(false);
 
   const startInterview = async () => {
+    if (!hasConsent()) {
+      router.push(`/consent?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      return;
+    }
     setError(null);
     setIsPreparing(true);
     setTranscript([]);
     setCurrentIndex(0);
+    setActivePrompt(questions[0]);
+    setProbeUsedFor(null);
     setPortfolio(null);
     setIsReviewOpen(false);
 
@@ -117,6 +128,7 @@ function TextInterviewContent() {
       setTranscript([
         { id: 'assistant-1', role: 'assistant', content: questions[0], timestamp: Date.now() },
       ]);
+      setActivePrompt(questions[0]);
       setIsStarted(true);
     } catch (err) {
       setSessionId(null);
@@ -124,6 +136,7 @@ function TextInterviewContent() {
       setTranscript([
         { id: 'assistant-1', role: 'assistant', content: questions[0], timestamp: Date.now() },
       ]);
+      setActivePrompt(questions[0]);
       setIsStarted(true);
       setError(err instanceof Error ? err.message : 'Running this text session locally.');
     } finally {
@@ -214,8 +227,25 @@ function TextInterviewContent() {
       timestamp: Date.now(),
     };
     const nextTranscript = [...transcript, answerMessage];
+    const assessment = assessAnswer(answer.trim());
+
+    if (assessment.needsProbe && probeUsedFor !== currentIndex) {
+      const probe = buildProbePrompt(questions[currentIndex], assessment);
+      const probeMessage: VoiceMessage = {
+        id: `assistant-${nextTranscript.length + 1}`,
+        role: 'assistant',
+        content: probe,
+        timestamp: Date.now(),
+      };
+      setTranscript([...nextTranscript, probeMessage]);
+      setProbeUsedFor(currentIndex);
+      setActivePrompt(probe);
+      setAnswer('');
+      return;
+    }
 
     const nextIndex = currentIndex + 1;
+    setProbeUsedFor(null);
     if (nextIndex < questions.length) {
       const nextQuestion: VoiceMessage = {
         id: `assistant-${nextTranscript.length + 1}`,
@@ -225,6 +255,7 @@ function TextInterviewContent() {
       };
       setTranscript([...nextTranscript, nextQuestion]);
       setCurrentIndex(nextIndex);
+      setActivePrompt(questions[nextIndex]);
       setAnswer('');
       return;
     }
@@ -310,7 +341,7 @@ function TextInterviewContent() {
                   Question {Math.min(currentIndex + 1, questions.length)} of {questions.length}
                 </div>
                 <p className="text-base font-extrabold text-[#042c60] leading-snug">
-                  {questions[Math.min(currentIndex, questions.length - 1)]}
+                  {activePrompt || questions[Math.min(currentIndex, questions.length - 1)]}
                 </p>
               </div>
 
@@ -377,6 +408,18 @@ function TextInterviewContent() {
           isOpen={isReviewOpen}
           onClose={() => setIsReviewOpen(false)}
           portfolioData={portfolio}
+          onCreateShareLink={async () => {
+            if (!sessionId) return null;
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+            const res = await fetch(`/api/interviews/${sessionId}/share`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ guestToken: guestToken ?? undefined }),
+            });
+            const data = await res.json();
+            return res.ok && typeof data.url === 'string' ? data.url : null;
+          }}
         />
       )}
     </div>

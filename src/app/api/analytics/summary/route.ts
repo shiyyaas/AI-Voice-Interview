@@ -8,6 +8,7 @@ import {
   type DimensionName,
 } from '@/lib/evaluation/dimensions';
 import { getEvaluationMetrics } from '@/lib/evaluation/metrics';
+import { summarizeLatency, type LatencyMetric } from '@/lib/voice/latency';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,7 +26,7 @@ export async function GET(req: NextRequest) {
 
     const { data: sessions, error: sessionsError } = await supabase
       .from('interview_sessions')
-      .select('id, session_status, started_at, ended_at, duration_seconds, created_at')
+      .select('id, session_status, started_at, ended_at, duration_seconds, metadata, created_at')
       .eq('user_id', auth.userId)
       .order('created_at', { ascending: false })
       .limit(200);
@@ -54,6 +55,29 @@ export async function GET(req: NextRequest) {
         .in('session_id', sessionIds)
         .order('created_at', { ascending: true });
       feedbackRows = (data ?? []) as typeof feedbackRows;
+    }
+
+    const latencyMetrics: LatencyMetric[] = [];
+    for (const session of sessionRows) {
+      const metadata =
+        session.metadata && typeof session.metadata === 'object'
+          ? (session.metadata as Record<string, unknown>)
+          : {};
+      const rawMetrics = metadata.latency;
+      if (!Array.isArray(rawMetrics)) continue;
+      for (const rawMetric of rawMetrics) {
+        if (!rawMetric || typeof rawMetric !== 'object') continue;
+        const metric = rawMetric as Record<string, unknown>;
+        if (!['call_start', 'first_audio', 'turn'].includes(String(metric.name))) continue;
+        const durationMs = Number(metric.durationMs);
+        if (!Number.isFinite(durationMs)) continue;
+        latencyMetrics.push({
+          name: metric.name as LatencyMetric['name'],
+          durationMs: Math.max(0, durationMs),
+          recordedAt:
+            typeof metric.recordedAt === 'string' ? metric.recordedAt : new Date().toISOString(),
+        });
+      }
     }
 
     const completed = sessionRows.filter((session) => session.session_status === 'completed').length;
@@ -113,6 +137,7 @@ export async function GET(req: NextRequest) {
         dimensionTotalCount > 0
           ? Math.round((evidenceCount / dimensionTotalCount) * 100) / 100
           : 0,
+      latency: summarizeLatency(latencyMetrics),
       evaluatorMetrics: getEvaluationMetrics(),
     });
   } catch (error: unknown) {

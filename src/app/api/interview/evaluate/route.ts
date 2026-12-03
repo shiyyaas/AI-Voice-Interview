@@ -12,6 +12,7 @@ import {
 } from '@/lib/rate-limit';
 import type { Json } from '@/lib/supabase/types';
 import { normalizeTranscriptInput } from '@/lib/interview/transcript';
+import { checkCostCaps } from '@/lib/cost/caps';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVALUATABLE_STATUSES = new Set(['completed', 'active', 'interrupted']);
@@ -48,6 +49,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         { success: false, error: 'Field "transcript" is required and cannot be empty.' },
         { status: 400 }
+      );
+    }
+    const clientCostCap = checkCostCaps({
+      transcriptText: normalizedClientTranscript.text,
+      runs: 1,
+    });
+    if (!clientCostCap.ok) {
+      return NextResponse.json(
+        { success: false, error: clientCostCap.error, code: clientCostCap.code },
+        { status: 429 }
       );
     }
 
@@ -153,6 +164,14 @@ export async function POST(req: NextRequest) {
           reason: 'no_candidate_speech',
         },
         { status: 400 }
+      );
+    }
+
+    const transcriptCostCap = checkCostCaps({ transcriptText: transcriptToEvaluate, runs: 1 });
+    if (!transcriptCostCap.ok) {
+      return NextResponse.json(
+        { success: false, error: transcriptCostCap.error, code: transcriptCostCap.code },
+        { status: 429 }
       );
     }
 

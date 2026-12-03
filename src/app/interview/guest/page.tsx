@@ -2,7 +2,7 @@
 
 import React, { Suspense, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Navbar } from '@/components/ui/Navbar';
 import { Button } from '@/components/ui/Button';
 import { ConnectionStatusBadge } from '@/components/interview/ConnectionStatusBadge';
@@ -14,6 +14,7 @@ import { useVoiceEngine } from '@/context/VoiceEngineContext';
 import { useAuth } from '@/context/AuthContext';
 import { DEFAULT_BLUEPRINT_ID, getInterviewBlueprint } from '@/lib/interview/blueprints';
 import { saveGuestSession } from '@/lib/interview/guest-storage';
+import { hasConsent } from '@/lib/consent/consent';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
 import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
@@ -32,6 +33,7 @@ function createUuid(): string {
 
 function GuestInterviewContent() {
   const searchParams = useSearchParams();
+  const router = useRouter();
   const blueprint = searchParams.get('blueprint') || DEFAULT_BLUEPRINT_ID;
   const { accessToken } = useAuth();
 
@@ -42,6 +44,7 @@ function GuestInterviewContent() {
     volume,
     networkQuality,
     isMuted,
+    latencyMetrics,
     startSession,
     endSession,
     interruptSession,
@@ -89,6 +92,7 @@ function GuestInterviewContent() {
   const sessionPersistedRef = useRef(false);
   const sessionAuthTokenRef = useRef<string | null>(null);
   const guestTokenRef = useRef<string | null>(null);
+  const latencyPostedRef = useRef(false);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -196,6 +200,33 @@ function GuestInterviewContent() {
     }
   }, [connectionState, triggerAutoEvaluation]);
 
+  useEffect(() => {
+    if (
+      connectionState !== 'completed' ||
+      latencyPostedRef.current ||
+      latencyMetrics.length === 0 ||
+      !sessionIdRef.current
+    ) {
+      return;
+    }
+    latencyPostedRef.current = true;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (sessionAuthTokenRef.current) {
+      headers.Authorization = `Bearer ${sessionAuthTokenRef.current}`;
+    }
+    void fetch(`/api/interviews/${sessionIdRef.current}/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        metrics: latencyMetrics,
+        source: 'vapi',
+        guestToken: guestTokenRef.current ?? undefined,
+      }),
+    }).catch(() => {
+      // Telemetry is best-effort and must not block evaluation.
+    });
+  }, [connectionState, latencyMetrics]);
+
   const handleRetryEvaluation = () => {
     hasEvaluatedRef.current = true;
     void triggerAutoEvaluation();
@@ -208,6 +239,10 @@ function GuestInterviewContent() {
   };
 
   const handleStartInterview = async () => {
+    if (!hasConsent()) {
+      router.push(`/consent?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      return;
+    }
     hasEvaluatedRef.current = false;
     sessionAuthTokenRef.current = accessToken ?? null;
     guestTokenRef.current = null;
@@ -219,6 +254,7 @@ function GuestInterviewContent() {
     setEvaluationError(null);
     setNoSpeechCaptured(false);
     setEvaluationPersisted(false);
+    latencyPostedRef.current = false;
     setIsPreparing(true);
     resetSession();
 
@@ -294,6 +330,7 @@ function GuestInterviewContent() {
     sessionIdRef.current = null;
     sessionPersistedRef.current = false;
     guestTokenRef.current = null;
+    latencyPostedRef.current = false;
     resetSession();
   };
 
@@ -546,6 +583,20 @@ function GuestInterviewContent() {
           isOpen={isReviewOpen}
           onClose={() => setIsReviewOpen(false)}
           portfolioData={reviewPortfolio}
+          onCreateShareLink={async () => {
+            if (!sessionIdRef.current || !sessionPersistedRef.current) return null;
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (sessionAuthTokenRef.current) {
+              headers.Authorization = `Bearer ${sessionAuthTokenRef.current}`;
+            }
+            const res = await fetch(`/api/interviews/${sessionIdRef.current}/share`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ guestToken: guestTokenRef.current ?? undefined }),
+            });
+            const data = await res.json();
+            return res.ok && typeof data.url === 'string' ? data.url : null;
+          }}
         />
       )}
     </div>

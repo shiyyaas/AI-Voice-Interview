@@ -1,5 +1,7 @@
 import Vapi from '@vapi-ai/web';
 import { requestMicrophoneAccess, releaseMediaStream } from './microphone';
+import { LatencyTracker, type LatencyMetric } from './latency';
+import { SilenceMonitor } from './silence';
 import type {
   VoiceConnectionState,
   VoiceMessage,
@@ -17,9 +19,13 @@ export interface VapiServiceCallbacks {
   onCallStart?: () => void;
   onCallEnd?: () => void;
   onCallId?: (callId: string) => void;
+  onSilence?: () => void;
+  onSilenceTimeout?: () => void;
+  onLatency?: (metric: LatencyMetric) => void;
 }
 
 export class VapiVoiceService {
+  public readonly kind = 'vapi' as const;
   private vapi: Vapi | null = null;
   private currentStream: MediaStream | null = null;
   private state: VoiceConnectionState = 'idle';
@@ -30,10 +36,24 @@ export class VapiVoiceService {
   private networkListener: (() => void) | null = null;
   private currentVolume = 0;
   private activeAssistantId: string | null = null;
+  private readonly latency = new LatencyTracker();
+  private readonly silenceMonitor: SilenceMonitor;
+  private startRequestedAt = 0;
+  private firstAudioRecorded = false;
 
   constructor(config: VoiceEngineConfig, callbacks: VapiServiceCallbacks) {
     this.config = config;
     this.callbacks = callbacks;
+    this.silenceMonitor = new SilenceMonitor({
+      onPrompt: () => {
+        this.say('Take your time. When you are ready, please answer the question.');
+        this.callbacks.onSilence?.();
+      },
+      onAdvance: () => {
+        this.nudge('The candidate has been silent. Move to the next question now.');
+        this.callbacks.onSilenceTimeout?.();
+      },
+    });
   }
 
   public getState(): VoiceConnectionState {
@@ -67,12 +87,15 @@ export class VapiVoiceService {
     // Call start
     vapi.on('call-start', () => {
       this.setState('active');
+      this.recordLatency('call_start', Date.now() - this.startRequestedAt);
+      this.silenceMonitor.start();
       this.callbacks.onCallStart?.();
       this.startNetworkMonitoring();
     });
 
     // Call end (explicit or unexpected session drops)
     vapi.on('call-end', () => {
+      this.silenceMonitor.stop();
       this.stopNetworkMonitoring();
       this.setState('completed');
       this.callbacks.onCallEnd?.();
@@ -81,6 +104,12 @@ export class VapiVoiceService {
 
     // Native user interruptions tracking
     vapi.on('speech-start', () => {
+      this.silenceMonitor.markSpeech();
+      if (!this.firstAudioRecorded) {
+        this.firstAudioRecorded = true;
+        this.recordLatency('first_audio', Date.now() - this.startRequestedAt);
+      }
+      this.latency.mark('assistant_speech_start');
       // User started speaking while assistant might be speaking - marks an interruption state
       if (this.state === 'active') {
         this.setState('interrupted');
@@ -88,6 +117,9 @@ export class VapiVoiceService {
     });
 
     vapi.on('speech-end', () => {
+      this.silenceMonitor.markSpeech();
+      const turnMetric = this.latency.measure('turn', 'assistant_speech_start');
+      if (turnMetric) this.callbacks.onLatency?.(turnMetric);
       // User finished speaking, resume active voice conversation state
       if (this.state === 'interrupted') {
         this.setState('active');
@@ -111,6 +143,9 @@ export class VapiVoiceService {
         const content = rawMessage.transcript || '';
 
         if (content.trim()) {
+          if (role === 'user' && transcriptType === 'final') {
+            this.silenceMonitor.markSpeech();
+          }
           this.callbacks.onMessage?.({
             id: `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
             role,
@@ -126,6 +161,7 @@ export class VapiVoiceService {
     vapi.on('error', (err: any) => {
       const errorObj = err instanceof Error ? err : new Error(typeof err === 'string' ? err : 'Vapi Connection Error');
       console.error('[VoiceEngine] Vapi error encountered:', errorObj);
+      this.silenceMonitor.stop();
       this.callbacks.onError?.(errorObj);
 
       // Never leave an errored call in an active-looking state.
@@ -148,6 +184,10 @@ export class VapiVoiceService {
     assistantOverrides?: Record<string, unknown>;
   }): Promise<{ success: boolean; microphoneStatus: MicrophoneStatus; error?: string }> {
     this.setState('connecting');
+    this.startRequestedAt = Date.now();
+    this.firstAudioRecorded = false;
+    this.latency.reset();
+    this.latency.mark('call_requested', this.startRequestedAt);
 
     // Step 1: Pre-flight native microphone hardware access
     const micResult = await requestMicrophoneAccess();
@@ -259,6 +299,35 @@ export class VapiVoiceService {
   /**
    * Mutes or unmutes the candidate microphone.
    */
+  public say(message: string): void {
+    try {
+      this.vapi?.send({ type: 'say', message });
+    } catch (err) {
+      console.warn('[VoiceEngine] Unable to speak a prompt:', err);
+    }
+  }
+
+  public nudge(content: string): void {
+    try {
+      this.vapi?.send({
+        type: 'add-message',
+        message: { role: 'system', content },
+        triggerResponseEnabled: true,
+      });
+    } catch (err) {
+      console.warn('[VoiceEngine] Unable to send a system nudge:', err);
+    }
+  }
+
+  public getLatencyMetrics(): LatencyMetric[] {
+    return this.latency.getMetrics();
+  }
+
+  private recordLatency(name: 'call_start' | 'first_audio' | 'turn', durationMs: number): void {
+    const metric = this.latency.record(name, durationMs);
+    this.callbacks.onLatency?.(metric);
+  }
+
   public setMuted(muted: boolean): void {
     try {
       this.vapi?.setMuted(muted);
@@ -272,6 +341,9 @@ export class VapiVoiceService {
    * interview can reuse the same instance and its listeners.
    */
   public reset(): void {
+    this.silenceMonitor.stop();
+    this.latency.reset();
+    this.firstAudioRecorded = false;
     this.stopNetworkMonitoring();
     this.cleanupMediaStream();
 
@@ -296,6 +368,7 @@ export class VapiVoiceService {
   public async stop(): Promise<void> {
     if (this.state === 'idle' || this.state === 'completed') return;
 
+    this.silenceMonitor.stop();
     this.stopNetworkMonitoring();
 
     try {
@@ -315,6 +388,7 @@ export class VapiVoiceService {
    */
   public destroy(): void {
     this.isDestroyed = true;
+    this.silenceMonitor.stop();
     this.stopNetworkMonitoring();
     this.cleanupMediaStream();
 
