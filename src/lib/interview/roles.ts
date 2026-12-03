@@ -23,6 +23,7 @@ export const ROLE_CATALOGUE: RoleDefinition[] = [
   {
     title: 'Full Stack Engineer',
     defaultStack: ['TypeScript', 'React', 'Node.js', 'SQL'],
+    aliases: ['Software Engineer', 'Software Development Engineer', 'SDE'],
   },
   {
     title: 'Data Engineer',
