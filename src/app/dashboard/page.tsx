@@ -12,6 +12,7 @@ import { CompetencyRadarChart } from '@/components/analytics/CompetencyRadarChar
 import { SessionReviewDrawer } from '@/components/interview/SessionReviewDrawer';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { INTERVIEW_BLUEPRINTS } from '@/lib/interview/blueprints';
+import { COMPANY_TEMPLATES, getCompanyTemplate } from '@/lib/interview/company-templates';
 import { useAuth } from '@/context/AuthContext';
 import {
   averageCompetency,
@@ -54,13 +55,18 @@ import {
   AlertCircle,
   Loader2,
   LogIn,
+  RotateCcw,
 } from 'lucide-react';
 
 export default function DashboardPage() {
   const { user, accessToken, isLoading: authLoading } = useAuth();
   const [activeTab, setActiveTab] = useState<'blueprints' | 'analytics'>('blueprints');
   const [selectedRole, setSelectedRole] = useState<string>(INTERVIEW_BLUEPRINTS[0].id);
+  const [companyTemplateId, setCompanyTemplateId] = useState<string>('');
   const selectedBlueprint = INTERVIEW_BLUEPRINTS.find((role) => role.id === selectedRole) ?? INTERVIEW_BLUEPRINTS[0];
+  const selectedCompanyTemplate = getCompanyTemplate(companyTemplateId);
+  const effectiveRoleTitle = selectedCompanyTemplate?.roleTitle ?? selectedBlueprint.title;
+  const effectiveSkills = selectedCompanyTemplate?.skills ?? selectedBlueprint.skills;
   const [experienceLevel, setExperienceLevel] = useState<ExperienceLevel>(selectedBlueprint.experienceLevel);
   const [interviewType, setInterviewType] = useState<InterviewType>(selectedBlueprint.interviewType);
   const [durationMinutes, setDurationMinutes] = useState<number>(selectedBlueprint.duration);
@@ -167,6 +173,16 @@ export default function DashboardPage() {
     });
   }, [user, historySessions, guestRecords]);
 
+  const resumableSessions = useMemo(
+    () =>
+      user
+        ? historySessions.filter((session) =>
+            ['active', 'interrupted', 'connecting'].includes(session.status)
+          )
+        : [],
+    [user, historySessions]
+  );
+
   const chartData = useMemo(() => [...dataPoints].reverse(), [dataPoints]);
   const aggregateCompetency = useMemo(
     () => (user ? averageCompetency(historySessions) : averageGuestCompetency(guestRecords)),
@@ -199,8 +215,8 @@ export default function DashboardPage() {
       ? canonicalPoints.reduce((total, point) => total + (point.canonicalOverall ?? 0), 0) /
         canonicalPoints.length
       : 0;
-  const launchHref = `/interview/guest?blueprint=${selectedRole}&experience=${experienceLevel}&type=${interviewType}&duration=${durationMinutes}&questions=${questionCount}`;
-  const textModeHref = `/interview/text?role=${encodeURIComponent(selectedBlueprint.title)}&experience=${experienceLevel}&type=${interviewType}`;
+  const launchHref = `/interview/guest?blueprint=${selectedRole}&role=${encodeURIComponent(effectiveRoleTitle)}&skills=${encodeURIComponent(effectiveSkills.join(','))}&experience=${experienceLevel}&type=${interviewType}&duration=${durationMinutes}&questions=${questionCount}`;
+  const textModeHref = `/interview/text?role=${encodeURIComponent(effectiveRoleTitle)}&skills=${encodeURIComponent(effectiveSkills.join(','))}&experience=${experienceLevel}&type=${interviewType}`;
 
   const openReview = (point: ScoreDataPoint) => {
     if (user) {
@@ -242,6 +258,7 @@ export default function DashboardPage() {
   const selectBlueprint = (roleId: string) => {
     const role = INTERVIEW_BLUEPRINTS.find((item) => item.id === roleId);
     setSelectedRole(roleId);
+    setCompanyTemplateId('');
     if (role) {
       setExperienceLevel(role.experienceLevel);
       setInterviewType(role.interviewType);
@@ -266,6 +283,17 @@ export default function DashboardPage() {
     } finally {
       setIsLoadingMore(false);
     }
+  };
+
+  const applyCompanyTemplate = (templateId: string) => {
+    setCompanyTemplateId(templateId);
+    const template = getCompanyTemplate(templateId);
+    if (!template) return;
+    setSelectedRole(template.blueprintId);
+    setExperienceLevel(template.experienceLevel);
+    setInterviewType(template.interviewType);
+    setDurationMinutes(template.duration);
+    setQuestionCount(template.questionCount);
   };
 
   return (
@@ -341,6 +369,104 @@ export default function DashboardPage() {
               <p className="text-sm text-[#777777] font-medium mt-1">
                 Select a specialized AI interviewer blueprint to configure your real-time voice session.
               </p>
+            </div>
+
+            <div className="p-6 rounded-[12px] border-2 border-[#e5e5e5] bg-white space-y-4">
+              <div>
+                <h2 className="text-sm font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
+                  Session Setup
+                </h2>
+                <p className="text-xs font-medium text-[#777777] mt-1">
+                  Apply a company preset or fine-tune the interview before launching.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <label className="space-y-1 lg:col-span-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#777777]">
+                    Company preset
+                  </span>
+                  <select
+                    value={companyTemplateId}
+                    onChange={(event) => applyCompanyTemplate(event.target.value)}
+                    className="w-full rounded-[12px] border-2 border-[#e5e5e5] bg-white px-3 py-2 text-xs font-bold text-[#042c60] focus:border-[#1cb0f6] focus:outline-none"
+                  >
+                    <option value="">Custom / role blueprint</option>
+                    {COMPANY_TEMPLATES.map((template) => (
+                      <option key={template.id} value={template.id}>
+                        {template.company} — {template.roleTitle}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#777777]">
+                    Experience
+                  </span>
+                  <select
+                    value={experienceLevel}
+                    onChange={(event) => setExperienceLevel(event.target.value as ExperienceLevel)}
+                    className="w-full rounded-[12px] border-2 border-[#e5e5e5] bg-white px-3 py-2 text-xs font-bold text-[#042c60] focus:border-[#1cb0f6] focus:outline-none"
+                  >
+                    {(['intern', 'junior', 'mid', 'senior', 'lead', 'executive'] as ExperienceLevel[]).map((level) => (
+                      <option key={level} value={level}>{level}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#777777]">
+                    Interview type
+                  </span>
+                  <select
+                    value={interviewType}
+                    onChange={(event) => setInterviewType(event.target.value as InterviewType)}
+                    className="w-full rounded-[12px] border-2 border-[#e5e5e5] bg-white px-3 py-2 text-xs font-bold text-[#042c60] focus:border-[#1cb0f6] focus:outline-none"
+                  >
+                    {(['technical', 'behavioral', 'system_design', 'mixed'] as InterviewType[]).map((type) => (
+                      <option key={type} value={type}>{type.replace('_', ' ')}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#777777]">
+                    Duration
+                  </span>
+                  <select
+                    value={durationMinutes}
+                    onChange={(event) => setDurationMinutes(Number(event.target.value))}
+                    className="w-full rounded-[12px] border-2 border-[#e5e5e5] bg-white px-3 py-2 text-xs font-bold text-[#042c60] focus:border-[#1cb0f6] focus:outline-none"
+                  >
+                    {[5, 10, 15, 20, 30, 45, 60].map((minutes) => (
+                      <option key={minutes} value={minutes}>{minutes} min</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-[0.053em] text-[#777777]">
+                    Questions
+                  </span>
+                  <select
+                    value={questionCount}
+                    onChange={(event) => setQuestionCount(Number(event.target.value))}
+                    className="w-full rounded-[12px] border-2 border-[#e5e5e5] bg-white px-3 py-2 text-xs font-bold text-[#042c60] focus:border-[#1cb0f6] focus:outline-none"
+                  >
+                    {[3, 5, 6, 7, 8, 9, 10].map((count) => (
+                      <option key={count} value={count}>{count}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="text-xs font-bold text-[#042c60]">
+                {effectiveRoleTitle} • {experienceLevel} • {interviewType} • {durationMinutes} min • {questionCount} questions
+              </p>
+              {selectedCompanyTemplate && (
+                <p className="text-xs font-medium text-[#777777]">
+                  {selectedCompanyTemplate.description} Focus: {selectedCompanyTemplate.focusAreas.join(', ')}.
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -606,7 +732,7 @@ export default function DashboardPage() {
                 <div className="py-8 flex items-center justify-center">
                   <Loader2 className="w-6 h-6 animate-spin text-[#58cc02]" />
                 </div>
-              ) : dataPoints.length === 0 ? (
+              ) : dataPoints.length === 0 && resumableSessions.length === 0 ? (
                 <div className="py-10 text-center space-y-2">
                   <p className="text-sm font-extrabold text-[#042c60] uppercase tracking-[0.053em]">
                     No sessions recorded yet
@@ -622,6 +748,37 @@ export default function DashboardPage() {
                 </div>
               ) : (
                 <div className="divide-y-2 border-[#e5e5e5]">
+                  {resumableSessions.length > 0 && (
+                    <div className="py-4 space-y-3">
+                      <div className="flex items-center space-x-2 text-[#1cb0f6]">
+                        <RotateCcw className="w-4 h-4" />
+                        <h4 className="text-xs font-extrabold uppercase tracking-[0.053em]">
+                          Resume interrupted sessions
+                        </h4>
+                      </div>
+                      {resumableSessions.map((session) => (
+                        <div
+                          key={`resume-${session.id}`}
+                          className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-[12px] border-2 border-[#1cb0f6] bg-[#f0f9ff] p-3"
+                        >
+                          <div>
+                            <div className="text-sm font-extrabold text-[#042c60]">{session.roleTitle}</div>
+                            <div className="text-xs font-medium text-[#777777]">
+                              {session.status} • started {formatRelativeDate(session.startedAt ?? session.createdAt)}
+                            </div>
+                          </div>
+                          <Link
+                            href={`/interview/guest?resumeSession=${session.id}&role=${encodeURIComponent(session.roleTitle)}&type=technical`}
+                          >
+                            <Button variant="blue" size="sm">
+                              <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                              Resume
+                            </Button>
+                          </Link>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {dataPoints.map((session) => (
                     <div
                       key={session.id}

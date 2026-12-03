@@ -1,5 +1,6 @@
 import { dimensionLabel, weightedOverallScore, type DimensionName } from '@/lib/evaluation/dimensions';
 import type { PortfolioExportData } from './session-portfolio';
+import { analyzeDelivery } from '@/lib/evaluation/delivery';
 
 function pdfSafeText(value: string): string {
   return value
@@ -24,6 +25,7 @@ export function buildScorecardLines(data: PortfolioExportData): string[] {
       )
     : null;
   const improvements = evaluation.improvements ?? evaluation.weaknesses;
+  const delivery = analyzeDelivery(data.transcript, data.durationSeconds);
 
   const lines: string[] = [
     'InterviewLoop - Session Scorecard',
@@ -38,6 +40,17 @@ export function buildScorecardLines(data: PortfolioExportData): string[] {
     hasCanonical ? 'Confidence is an estimate, not a psychological assessment.' : '',
     '',
   ];
+
+  if (delivery.available) {
+    lines.push(
+      'Delivery metrics',
+      `Words: ${delivery.wordCount}`,
+      `Words per minute: ${delivery.wordsPerMinute ?? 'N/A'}`,
+      `Filler words: ${delivery.fillerCount} (${delivery.fillerRatePer100Words} per 100 words)`,
+      `Longest turn gap: ${delivery.longestGapSeconds !== null ? `${delivery.longestGapSeconds}s` : 'N/A'}`,
+      ''
+    );
+  }
 
   if (hasCanonical) {
     lines.push('Evidence scorecard');

@@ -18,6 +18,7 @@ import { hasConsent } from '@/lib/consent/consent';
 import type { PortfolioExportData } from '@/lib/export/session-portfolio';
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
 import type { ExperienceLevel, InterviewType } from '@/lib/interview/types';
+import type { VoiceMessage } from '@/lib/voice/types';
 import { PhoneOff, Play, RefreshCw, AlertTriangle, ArrowLeft, Award, Sparkles, Mic, MicOff } from 'lucide-react';
 
 function createUuid(): string {
@@ -45,6 +46,7 @@ function GuestInterviewContent() {
     networkQuality,
     isMuted,
     latencyMetrics,
+    hydrateTranscript,
     startSession,
     endSession,
     interruptSession,
@@ -59,6 +61,10 @@ function GuestInterviewContent() {
   const interviewConfig = useMemo(() => {
     const durationParam = Number(searchParams.get('duration'));
     const questionsParam = Number(searchParams.get('questions'));
+    const skillsParam = searchParams.get('skills');
+    const skills = skillsParam
+      ? skillsParam.split(',').map((skill) => skill.trim()).filter(Boolean)
+      : blueprintConfig.skills;
     return {
       roleTitle: searchParams.get('role') || blueprintConfig.title,
       experienceLevel: (searchParams.get('experience') || blueprintConfig.experienceLevel) as ExperienceLevel,
@@ -71,11 +77,11 @@ function GuestInterviewContent() {
         Number.isInteger(questionsParam) && questionsParam >= 6 && questionsParam <= 10
           ? questionsParam
           : blueprintConfig.questionCount,
-      skills: blueprintConfig.skills,
+      skills: skills.length > 0 ? skills : blueprintConfig.skills,
     };
   }, [blueprintConfig, searchParams]);
 
-  const textModeHref = `/interview/text?role=${encodeURIComponent(interviewConfig.roleTitle)}&experience=${interviewConfig.experienceLevel}&type=${interviewConfig.interviewType}`;
+  const textModeHref = `/interview/text?role=${encodeURIComponent(interviewConfig.roleTitle)}&skills=${encodeURIComponent(interviewConfig.skills.join(','))}&experience=${interviewConfig.experienceLevel}&type=${interviewConfig.interviewType}`;
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isPreparing, setIsPreparing] = useState(false);
@@ -86,6 +92,17 @@ function GuestInterviewContent() {
   const [noSpeechCaptured, setNoSpeechCaptured] = useState(false);
   const [evaluationPersisted, setEvaluationPersisted] = useState(false);
   const [showTranscript, setShowTranscript] = useState(true);
+  const [resumeInfo, setResumeInfo] = useState<{
+    sessionId: string;
+    status: string;
+    roleTitle: string;
+    interviewType: InterviewType;
+    systemPrompt: string | null;
+    transcript: VoiceMessage[];
+  } | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+
+  const resumeSessionId = searchParams.get('resumeSession');
 
   const hasEvaluatedRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
@@ -95,6 +112,43 @@ function GuestInterviewContent() {
   const latencyPostedRef = useRef(false);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+
+  useEffect(() => {
+    if (!resumeSessionId || !accessToken) return;
+    let active = true;
+    setResumeError(null);
+
+    fetch(`/api/interviews/${resumeSessionId}/resume`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'Could not load the saved session.');
+        }
+        if (!active) return;
+        setResumeInfo({
+          sessionId: data.sessionId,
+          status: data.status,
+          roleTitle: data.roleTitle,
+          interviewType: data.interviewType,
+          systemPrompt: data.systemPrompt,
+          transcript: Array.isArray(data.transcript) ? data.transcript : [],
+        });
+        hydrateTranscript(Array.isArray(data.transcript) ? data.transcript : []);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setResumeError(
+            error instanceof Error ? error.message : 'Could not load the saved session.'
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [resumeSessionId, accessToken, hydrateTranscript]);
 
   useEffect(() => {
     let interval: NodeJS.Timeout | null = null;
@@ -259,31 +313,41 @@ function GuestInterviewContent() {
     resetSession();
 
     try {
-      const res = await fetch('/api/interview/create', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        },
-        body: JSON.stringify({
-          job_role: interviewConfig.roleTitle,
-          experience_level: interviewConfig.experienceLevel,
-          tech_stack: interviewConfig.skills,
-          question_count: interviewConfig.questionCount,
-          interview_type: interviewConfig.interviewType,
-          duration_minutes: interviewConfig.duration,
-        }),
-      });
-      const data = await res.json();
+      let activeSessionId = resumeInfo?.sessionId ?? null;
+      let systemPrompt = resumeInfo?.systemPrompt ?? null;
+      let guestToken: string | null = null;
 
-      if (!res.ok || !data.success || !data.session_id) {
-        setEvaluationError(data.error || 'Could not create the interview session. Please retry.');
-        return;
+      if (!resumeInfo) {
+        const res = await fetch('/api/interview/create', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
+          body: JSON.stringify({
+            job_role: interviewConfig.roleTitle,
+            experience_level: interviewConfig.experienceLevel,
+            tech_stack: interviewConfig.skills,
+            question_count: interviewConfig.questionCount,
+            interview_type: interviewConfig.interviewType,
+            duration_minutes: interviewConfig.duration,
+          }),
+        });
+        const data = await res.json();
+
+        if (!res.ok || !data.success || !data.session_id) {
+          setEvaluationError(data.error || 'Could not create the interview session. Please retry.');
+          return;
+        }
+
+        activeSessionId = data.session_id;
+        systemPrompt = typeof data.system_prompt === 'string' ? data.system_prompt : null;
+        guestToken = typeof data.guest_token === 'string' ? data.guest_token : null;
       }
 
-      sessionIdRef.current = data.session_id;
-      sessionPersistedRef.current = true;
-      guestTokenRef.current = typeof data.guest_token === 'string' ? data.guest_token : null;
+      sessionIdRef.current = activeSessionId;
+      sessionPersistedRef.current = Boolean(activeSessionId);
+      guestTokenRef.current = guestToken;
 
       const assistantOverrides: Record<string, unknown> = {
         variableValues: {
@@ -292,21 +356,25 @@ function GuestInterviewContent() {
         },
       };
 
-      if (data.system_prompt) {
+      if (systemPrompt) {
         assistantOverrides.model = {
           provider: 'google',
           model: 'gemini-2.5-flash',
-          messages: [{ role: 'system', content: data.system_prompt }],
+          messages: [{ role: 'system', content: systemPrompt }],
           temperature: 0.3,
         };
       }
 
       const started = await startSession({
         assistantOverrides,
-        sessionId: data.session_id,
+        sessionId: activeSessionId ?? undefined,
         authToken: sessionAuthTokenRef.current ?? undefined,
-        guestToken: guestTokenRef.current ?? undefined,
+        guestToken: guestToken ?? undefined,
       });
+
+      if (started && resumeInfo) {
+        hydrateTranscript(resumeInfo.transcript);
+      }
 
       if (!started) {
         setEvaluationError('Voice could not start. Continue in text mode instead.');
@@ -331,6 +399,8 @@ function GuestInterviewContent() {
     sessionPersistedRef.current = false;
     guestTokenRef.current = null;
     latencyPostedRef.current = false;
+    setResumeInfo(null);
+    setResumeError(null);
     resetSession();
   };
 
@@ -377,8 +447,32 @@ function GuestInterviewContent() {
           onRequestAccess={verifyMicrophone}
         />
 
+        {resumeInfo && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-6 p-4 rounded-[12px] bg-[#f0f9ff] border-2 border-[#1cb0f6] text-xs font-bold text-[#042c60] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2"
+          >
+            <span>
+              Resuming saved session ({resumeInfo.status}). {resumeInfo.transcript.length} transcript
+              message{resumeInfo.transcript.length === 1 ? '' : 's'} restored.
+            </span>
+            <Link href={textModeHref}>
+              <Button size="sm" variant="secondary">
+                Continue in text mode
+              </Button>
+            </Link>
+          </div>
+        )}
+
+        {resumeError && (
+          <div role="alert" className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] text-xs font-bold text-[#d93838]">
+            {resumeError}
+          </div>
+        )}
+
         {error && (
-          <div className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex items-center justify-between text-xs font-bold text-[#d93838]">
+          <div role="alert" aria-live="assertive" className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex items-center justify-between text-xs font-bold text-[#d93838]">
             <div className="flex items-center space-x-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{error.message}</span>
@@ -395,7 +489,7 @@ function GuestInterviewContent() {
         )}
 
         {(evaluationError || noSpeechCaptured) && (
-          <div className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs font-bold text-[#d93838]">
+          <div role="alert" aria-live="assertive" className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs font-bold text-[#d93838]">
             <div className="flex items-center space-x-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{evaluationError}</span>

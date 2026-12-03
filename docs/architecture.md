@@ -79,6 +79,24 @@ npm run study       # writes study-output/study-results.{json,csv}
 npm run agreement   # reads study-output/human-ratings.csv
 ```
 
+## Resume, delivery metrics, and presets
+
+- `GET /api/interviews/:id/resume` returns the saved transcript, config, and a resume
+  descriptor. The dashboard exposes interrupted/active sessions, and the guest room
+  restores the transcript before starting a replacement call against the same session.
+- `src/lib/evaluation/delivery.ts` derives candidate-only words, words per minute, filler
+  count, and the longest turn gap. The review drawer, Markdown portfolio, and PDF scorecard
+  all render the same metrics.
+- `src/lib/interview/company-templates.ts` provides company-specific presets (Google,
+  Amazon, Meta, Stripe, Microsoft, OpenAI). The dashboard setup panel applies the preset
+  and still allows experience, type, duration, and question-count overrides.
+
+## End-to-end tests
+
+`e2e/smoke.spec.ts` runs a Chromium smoke suite through Playwright. It covers the landing
+page, the consent gate, and a complete guest text interview with mocked create/evaluate
+routes, ending in the evidence scorecard. CI runs the suite after the unit/build job.
+
 ## Data and privacy
 
 - Guest tokens are opaque; only SHA-256 hashes are stored.

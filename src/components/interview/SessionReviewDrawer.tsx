@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { CompetencyRadarChart } from '@/components/analytics/CompetencyRadarChart';
 import {
@@ -10,6 +10,7 @@ import {
 } from '@/lib/export/session-portfolio';
 import { exportSessionScorecardPdf } from '@/lib/export/pdf-scorecard';
 import { dimensionLabel, weightedOverallScore, type DimensionName } from '@/lib/evaluation/dimensions';
+import { analyzeDelivery } from '@/lib/evaluation/delivery';
 import {
   X,
   Download,
@@ -21,6 +22,7 @@ import {
   Sparkles,
   Quote,
   MessageSquare,
+  Gauge,
   Share2,
   Copy,
   Trash2,
@@ -47,6 +49,15 @@ export function SessionReviewDrawer({
   const [isSharing, setIsSharing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -121,6 +132,7 @@ export function SessionReviewDrawer({
     : null;
   const improvements = evalData.improvements ?? evalData.weaknesses;
   const transcript = portfolioData.transcript;
+  const delivery = analyzeDelivery(transcript, portfolioData.durationSeconds);
 
   return (
     <div
@@ -243,6 +255,43 @@ export function SessionReviewDrawer({
             </div>
           )}
 
+          {delivery.available && (
+            <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
+              <div className="flex items-center space-x-2 text-[#042c60]">
+                <Gauge className="w-4 h-4 text-[#58cc02]" />
+                <h3 className="text-xs font-extrabold uppercase tracking-[0.053em]">
+                  Delivery Metrics
+                </h3>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="rounded-[12px] border-2 border-[#e5e5e5] p-3 text-center">
+                  <div className="text-[10px] font-bold uppercase text-[#777777]">Words / min</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{delivery.wordsPerMinute ?? '—'}</div>
+                </div>
+                <div className="rounded-[12px] border-2 border-[#e5e5e5] p-3 text-center">
+                  <div className="text-[10px] font-bold uppercase text-[#777777]">Fillers</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{delivery.fillerCount}</div>
+                  <div className="text-[10px] text-[#777777]">{delivery.fillerRatePer100Words} / 100 words</div>
+                </div>
+                <div className="rounded-[12px] border-2 border-[#e5e5e5] p-3 text-center">
+                  <div className="text-[10px] font-bold uppercase text-[#777777]">Longest gap</div>
+                  <div className="text-base font-extrabold text-[#042c60]">
+                    {delivery.longestGapSeconds !== null ? `${delivery.longestGapSeconds}s` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-[12px] border-2 border-[#e5e5e5] p-3 text-center">
+                  <div className="text-[10px] font-bold uppercase text-[#777777]">Words</div>
+                  <div className="text-base font-extrabold text-[#042c60]">{delivery.wordCount}</div>
+                </div>
+              </div>
+              {delivery.fillerWords.length > 0 && (
+                <p className="text-[11px] font-bold text-[#777777]">
+                  Most frequent: {delivery.fillerWords.slice(0, 3).map((item) => `${item.word} (${item.count})`).join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="border-2 border-[#e5e5e5] rounded-[12px] p-6 bg-white space-y-4">
             <div className="flex items-center justify-between border-b-2 border-[#e5e5e5] pb-3">
               <h3 className="text-xs font-extrabold uppercase tracking-[0.053em] text-[#042c60]">
@@ -362,13 +411,13 @@ export function SessionReviewDrawer({
                     aria-label="Shareable scorecard link"
                     className="flex-1 rounded-[12px] border-2 border-[#e5e5e5] px-3 py-2 text-xs font-medium text-[#042c60]"
                   />
-                  <Button variant="blue" size="sm" onClick={() => void handleCopyShare()}>
+                  <Button variant="blue" size="sm" onClick={() => void handleCopyShare()} aria-live="polite">
                     <Copy className="w-4 h-4 mr-1.5" />
                     {copied ? 'Copied!' : 'Copy link'}
                   </Button>
                 </>
               ) : (
-                <p className="text-xs font-bold text-[#d93838]">{shareError}</p>
+                <p role="alert" className="text-xs font-bold text-[#d93838]">{shareError}</p>
               )}
             </div>
           )}

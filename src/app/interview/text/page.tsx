@@ -58,10 +58,14 @@ function TextInterviewContent() {
   const roleTitle = searchParams.get('role') || blueprint.title;
   const experienceLevel = (searchParams.get('experience') || blueprint.experienceLevel) as ExperienceLevel;
   const interviewType = (searchParams.get('type') || blueprint.interviewType) as InterviewType;
-  const skills = useMemo(
-    () => (blueprint.title === roleTitle ? blueprint.skills : defaultTechStackForRole(roleTitle)),
-    [blueprint, roleTitle]
-  );
+  const skills = useMemo(() => {
+    const skillsParam = searchParams.get('skills');
+    if (skillsParam) {
+      const parsed = skillsParam.split(',').map((skill) => skill.trim()).filter(Boolean);
+      if (parsed.length > 0) return parsed;
+    }
+    return blueprint.title === roleTitle ? blueprint.skills : defaultTechStackForRole(roleTitle);
+  }, [blueprint, roleTitle, searchParams]);
   const questions = useMemo(
     () => buildQuestions(roleTitle, interviewType, skills),
     [roleTitle, interviewType, skills]
@@ -302,7 +306,7 @@ function TextInterviewContent() {
         </div>
 
         {error && (
-          <div className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs font-bold text-[#d93838]">
+          <div role="alert" aria-live="assertive" className="mb-6 p-4 rounded-[12px] bg-[#fff0f0] border-2 border-[#ff4b4b] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs font-bold text-[#d93838]">
             <div className="flex items-center space-x-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{error}</span>
@@ -370,7 +374,7 @@ function TextInterviewContent() {
               </Button>
 
               {isEvaluating && (
-                <p className="text-xs font-bold text-[#1cb0f6] flex items-center space-x-2">
+                <p role="status" aria-live="polite" className="text-xs font-bold text-[#1cb0f6] flex items-center space-x-2">
                   <RefreshCw className="w-4 h-4 animate-spin" />
                   <span>Evaluating the captured transcript...</span>
                 </p>

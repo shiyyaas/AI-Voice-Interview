@@ -10,3 +10,6 @@ coverage/
 *.tsbuildinfo
 .openhands/
 study-output/
+
+test-results/
+playwright-report/

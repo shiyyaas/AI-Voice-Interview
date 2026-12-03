@@ -91,6 +91,7 @@ npm test         # Vitest unit tests
 npm run lint     # ESLint via next lint
 npm run study    # 20 fixed answers x 10 runs -> study-output/
 npm run agreement # Cohen's kappa / ICC against human ratings
+npm run test:e2e  # Playwright smoke suite (Chromium)
 ```
 
 ## API routes
