@@ -1,6 +1,20 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '@/lib/supabase/types';
 
+export function getSupabaseServerConfigError(options: { requireServiceRole?: boolean } = {}): string | null {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '';
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+
+  if (!url || !anonKey || url.includes('placeholder-project')) {
+    return 'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.';
+  }
+  if (options.requireServiceRole && !serviceRoleKey) {
+    return 'Guest interviews require SUPABASE_SERVICE_ROLE_KEY because guest writes bypass RLS. Add it to the server environment and redeploy.';
+  }
+  return null;
+}
+
 function resolveSupabaseUrl(): string {
   return (
     process.env.NEXT_PUBLIC_SUPABASE_URL ||

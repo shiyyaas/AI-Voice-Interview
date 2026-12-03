@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateInterviewPrompt } from '@/lib/interview/gemini';
-import { getSupabaseServerClient } from '@/lib/supabase/server';
+import { getSupabaseServerClient, getSupabaseServerConfigError } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { createGuestToken } from '@/lib/supabase/guest-token';
 import { checkSessionAccess } from '@/lib/supabase/ownership';
@@ -30,6 +30,7 @@ const VALID_EXPERIENCE_LEVELS: ExperienceLevel[] = [
 const VALID_INTERVIEW_TYPES: InterviewType[] = [
   'technical',
   'behavioral',
+  'system_design',
   'mixed',
 ];
 
@@ -85,6 +86,13 @@ export async function POST(req: NextRequest) {
       );
     }
     const userId = auth.userId;
+    const configError = getSupabaseServerConfigError({ requireServiceRole: !userId });
+    if (configError) {
+      return NextResponse.json<CreateInterviewConfigResponse>(
+        { success: false, config_id: '', system_prompt: '', error: configError },
+        { status: 503 }
+      );
+    }
 
     const roleTitle = typeof job_role === 'string' ? job_role.trim() : '';
     if (!roleTitle) {

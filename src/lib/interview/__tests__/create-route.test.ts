@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 import { POST as createRouteHandler } from '@/app/api/interview/create/route';
 import * as supabaseServer from '@/lib/supabase/server';
 import * as authModule from '@/lib/supabase/auth';
+import { resetRateLimits } from '@/lib/rate-limit';
 
 function makeSupabaseMock(options: { sessionData?: unknown } = {}) {
   const configSingle = vi.fn().mockResolvedValue({ data: { id: 'config-1' }, error: null });
@@ -53,11 +54,31 @@ const validBody = {
 describe('POST /api/interview/create API Route', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetRateLimits();
     vi.spyOn(authModule, 'resolveRequestAuth').mockResolvedValue({
       userId: null,
       token: null,
       invalidToken: false,
     });
+  });
+
+  it('returns a clear 503 when Supabase is not configured', async () => {
+    const previousUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+
+    const res = await createRouteHandler(makeRequest(validBody));
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toContain('Supabase is not configured');
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = previousUrl;
+  });
+
+  it('accepts system_design interviews', async () => {
+    const { client } = makeSupabaseMock();
+    vi.spyOn(supabaseServer, 'getSupabaseServerClient').mockReturnValue(client as any);
+
+    const res = await createRouteHandler(makeRequest({ ...validBody, interview_type: 'system_design' }));
+    expect(res.status).toBe(201);
   });
 
   it('rejects invalid payloads missing job_role', async () => {

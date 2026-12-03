@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { COMPANY_TEMPLATES, getCompanyTemplate } from '@/lib/interview/company-templates';
 import { INTERVIEW_BLUEPRINTS } from '@/lib/interview/blueprints';
+import { findRoleDefinition } from '@/lib/interview/roles';
 
 describe('company templates', () => {
   it('provides unique, complete presets', () => {
@@ -14,6 +15,7 @@ describe('company templates', () => {
       expect(template.duration).toBeGreaterThan(0);
       expect(template.questionCount).toBeGreaterThanOrEqual(6);
       expect(INTERVIEW_BLUEPRINTS.some((blueprint) => blueprint.id === template.blueprintId)).toBe(true);
+      expect(findRoleDefinition(template.roleTitle)).toBeDefined();
     }
   });
 
