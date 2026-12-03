@@ -1,6 +1,7 @@
 import type { EvaluationPayload } from '@/lib/evaluation/evaluator';
 import type { VoiceMessage } from '@/lib/voice/types';
 import { weightedOverallScore } from '@/lib/evaluation/dimensions';
+import { analyzeDelivery } from '@/lib/evaluation/delivery';
 
 export interface PortfolioExportData {
   sessionId: string;
@@ -47,6 +48,16 @@ export function generateSessionPortfolioMarkdown(data: PortfolioExportData): str
   const comp = data.evaluation.competency_scores;
   const overall = canonicalOverall(data.evaluation);
   const hasCanonical = overall !== null;
+  const delivery = analyzeDelivery(data.transcript, data.durationSeconds);
+  const deliverySection = delivery.available
+    ? `
+## Delivery Metrics
+- **Words:** ${delivery.wordCount}
+- **Words per minute:** ${delivery.wordsPerMinute ?? 'N/A'}
+- **Filler words:** ${delivery.fillerCount} (${delivery.fillerRatePer100Words} per 100 words)
+- **Longest turn gap:** ${delivery.longestGapSeconds !== null ? `${delivery.longestGapSeconds}s` : 'N/A'}
+`
+    : '';
 
   const canonicalTable = hasCanonical
     ? `
@@ -83,7 +94,7 @@ ${(data.evaluation.dimensions ?? [])
 **Session ID:** \`${data.sessionId}\`
 
 ---
-${canonicalTable}${legacySummary}
+${canonicalTable}${legacySummary}${deliverySection}
 ### Competency Radar Matrix
 | Competency Dimension | Proficiency Score | Status |
 | :--- | :--- | :--- |

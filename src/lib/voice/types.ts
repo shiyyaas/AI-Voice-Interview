@@ -28,6 +28,7 @@ export interface VoiceMessage {
 }
 
 export interface VoiceEngineConfig {
+  provider?: 'vapi' | 'text';
   apiKey?: string;
   assistantId?: string;
   assistantOverrides?: Record<string, unknown>;

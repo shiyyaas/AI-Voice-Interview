@@ -4,6 +4,7 @@ import { getSupabaseServerClient } from '@/lib/supabase/server';
 import { resolveRequestAuth } from '@/lib/supabase/auth';
 import { createGuestToken } from '@/lib/supabase/guest-token';
 import { checkSessionAccess } from '@/lib/supabase/ownership';
+import { checkCostCaps } from '@/lib/cost/caps';
 import { defaultTechStackForRole, findRoleDefinition, roleCatalogueTitles } from '@/lib/interview/roles';
 import {
   checkRateLimit,
@@ -146,6 +147,17 @@ export async function POST(req: NextRequest) {
       );
     }
     const normalizedInterviewType = interview_type as InterviewType;
+
+    const costCap = checkCostCaps({
+      durationMinutes: parsedDuration,
+      questionCount: parsedQuestionCount,
+    });
+    if (!costCap.ok) {
+      return NextResponse.json<CreateInterviewConfigResponse>(
+        { success: false, config_id: '', system_prompt: '', error: costCap.error },
+        { status: 429 }
+      );
+    }
 
     const systemPrompt = await generateInterviewPrompt({
       jobRole: roleTitle,

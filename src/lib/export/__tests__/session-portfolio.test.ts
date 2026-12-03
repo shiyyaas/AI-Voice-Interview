@@ -58,5 +58,7 @@ describe('Session Portfolio Markdown Generator', () => {
     expect(md).toContain('Build an idempotent queue consumer');
     expect(md).toContain('Interviewer (AI)');
     expect(md).toContain('expand-and-contract migrations');
+    expect(md).toContain('## Delivery Metrics');
+    expect(md).toContain('Words per minute');
   });
 });

@@ -16,7 +16,8 @@ import type {
   NetworkQuality,
   VoiceEngineConfig,
 } from '@/lib/voice/types';
-import { VapiVoiceService } from '@/lib/voice/vapi-service';
+import { createVoiceProvider, type VoiceProvider } from '@/lib/voice/provider';
+import type { LatencyMetric } from '@/lib/voice/latency';
 import { mergeTranscriptMessage } from '@/lib/voice/messages';
 import { requestMicrophoneAccess } from '@/lib/voice/microphone';
 
@@ -28,6 +29,8 @@ export interface VoiceEngineContextValue {
   networkQuality: NetworkQuality;
   isMuted: boolean;
   callId: string | null;
+  latencyMetrics: LatencyMetric[];
+  hydrateTranscript: (messages: VoiceMessage[]) => void;
   startSession: (config?: {
     assistantId?: string;
     assistantOverrides?: Record<string, unknown>;
@@ -70,8 +73,9 @@ export function VoiceEngineProvider({
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [callId, setCallId] = useState<string | null>(null);
   const [error, setError] = useState<Error | null>(null);
+  const [latencyMetrics, setLatencyMetrics] = useState<LatencyMetric[]>([]);
 
-  const serviceRef = useRef<VapiVoiceService | null>(null);
+  const serviceRef = useRef<VoiceProvider | null>(null);
   const initialConfigRef = useRef<VoiceEngineConfig>(initialConfig);
   const activeSessionIdRef = useRef<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
@@ -109,7 +113,7 @@ export function VoiceEngineProvider({
   // service is not torn down on every provider render.
   const createService = useCallback(
     () =>
-      new VapiVoiceService(initialConfigRef.current, {
+      createVoiceProvider(initialConfigRef.current, {
         onStateChange: (newState) => {
           setConnectionState(newState);
         },
@@ -131,6 +135,9 @@ export function VoiceEngineProvider({
         onCallId: (id) => {
           setCallId(id);
           linkCallToSession(id);
+        },
+        onLatency: (metric) => {
+          setLatencyMetrics((prev) => [...prev, metric]);
         },
       }),
     [linkCallToSession]
@@ -168,6 +175,7 @@ export function VoiceEngineProvider({
       setError(null);
       setCallId(null);
       setMessages([]);
+      setLatencyMetrics([]);
       if (!serviceRef.current) return false;
 
       activeSessionIdRef.current = config?.sessionId ?? null;
@@ -189,6 +197,14 @@ export function VoiceEngineProvider({
     },
     []
   );
+
+  const hydrateTranscript = useCallback((nextMessages: VoiceMessage[]) => {
+    setMessages(
+      nextMessages.filter(
+        (message) => message.role === 'assistant' || message.role === 'user'
+      )
+    );
+  }, []);
 
   const endSession = useCallback(async () => {
     if (serviceRef.current) {
@@ -227,6 +243,7 @@ export function VoiceEngineProvider({
     setCallId(null);
     setIsMuted(false);
     setError(null);
+    setLatencyMetrics([]);
   }, []);
 
   const contextValue = useMemo<VoiceEngineContextValue>(
@@ -238,6 +255,8 @@ export function VoiceEngineProvider({
       networkQuality,
       isMuted,
       callId,
+      latencyMetrics,
+      hydrateTranscript,
       startSession,
       endSession,
       interruptSession,
@@ -255,6 +274,8 @@ export function VoiceEngineProvider({
       networkQuality,
       isMuted,
       callId,
+      latencyMetrics,
+      hydrateTranscript,
       startSession,
       endSession,
       interruptSession,

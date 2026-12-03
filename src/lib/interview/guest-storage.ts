@@ -46,6 +46,12 @@ export function saveGuestSession(record: StoredGuestSession): void {
   localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(next));
 }
 
+export function removeGuestSession(sessionId: string): void {
+  if (typeof window === 'undefined') return;
+  const next = loadGuestSessions().filter((item) => item.sessionId !== sessionId);
+  localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(next));
+}
+
 export function clearGuestSessions(): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(GUEST_STORAGE_KEY);

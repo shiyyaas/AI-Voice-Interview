@@ -11,6 +11,7 @@ import {
   replaceEvaluationRuns,
 } from '@/lib/interview/evaluation-persistence';
 import type { InterviewType } from '@/lib/interview/types';
+import { checkCostCaps } from '@/lib/cost/caps';
 
 const EVALUATABLE_STATUSES = new Set(['completed', 'active', 'interrupted']);
 const VALID_INTERVIEW_TYPES = new Set(['technical', 'behavioral', 'mixed']);
@@ -96,6 +97,13 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
   }
 
   const runs = Math.max(1, Math.min(10, Math.floor(Number(body.runs) || 1)));
+  const costCap = checkCostCaps({ transcriptText: transcriptToEvaluate, runs });
+  if (!costCap.ok) {
+    return NextResponse.json(
+      { success: false, error: costCap.error, code: costCap.code },
+      { status: 429 }
+    );
+  }
 
   const { evaluations, report } = await runRepeatedEvaluations(transcriptToEvaluate, {
     roleTitle,

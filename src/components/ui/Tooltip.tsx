@@ -33,6 +33,15 @@ export function Tooltip({
     right: 'right-full top-1/2 -translate-y-1/2 border-r-[#042c60] border-y-transparent border-l-transparent border-[6px]',
   };
 
+  const child = React.isValidElement(children)
+    ? React.cloneElement(
+        children as React.ReactElement<{ 'aria-describedby'?: string }>,
+        {
+          'aria-describedby': isVisible ? tooltipId : undefined,
+        }
+      )
+    : children;
+
   return (
     <div
       className="relative inline-flex items-center"
@@ -41,9 +50,10 @@ export function Tooltip({
       onFocus={() => setIsVisible(true)}
       onBlur={() => setIsVisible(false)}
     >
-      {children}
+      {child}
       {isVisible && (
         <div
+          id={tooltipId}
           role="tooltip"
           className={cn(
             'absolute z-50 px-3 py-1.5 text-xs font-bold text-white bg-[#042c60] rounded-[12px] border-2 border-[#000437] whitespace-nowrap pointer-events-none tracking-[0.053em] animate-in fade-in zoom-in-95 duration-150',
