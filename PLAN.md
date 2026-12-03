@@ -1,6 +1,5 @@
 # PLAN.md: Align AI Voice Interview with PRODUCT.md (v2)
 
-**Status:** Planning only. No application code has been changed.
 **Repository:** `shiyyaas/ai-voice-interview`, reviewed at `13cd418`
 **Date:** 2026-12-03
 **Replaces:** `plan.md` v1, incorporating the review of it and a second code pass.
