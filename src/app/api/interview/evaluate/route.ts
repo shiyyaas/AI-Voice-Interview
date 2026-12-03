@@ -16,7 +16,7 @@ import { checkCostCaps } from '@/lib/cost/caps';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVALUATABLE_STATUSES = new Set(['completed', 'active', 'interrupted']);
-const VALID_INTERVIEW_TYPES = new Set(['technical', 'behavioral', 'mixed']);
+const VALID_INTERVIEW_TYPES = new Set(['technical', 'behavioral', 'system_design', 'mixed']);
 
 export async function POST(req: NextRequest) {
   try {

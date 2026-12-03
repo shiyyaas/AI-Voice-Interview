@@ -70,12 +70,15 @@ npm run dev
 Then:
 
 1. Create a Supabase project and run the files in `supabase/migrations/` in order
-   (baseline, guest RLS hardening, product alignment).
+   (baseline, guest RLS hardening, product alignment, repair grants). The repair
+   migration fixes table grants and adds any skipped product-alignment columns.
 2. Create a Vapi assistant with a web call transport, and set its server URL to
    `<your-app-url>/api/webhooks/vapi` with an `x-vapi-secret` header matching
    `VAPI_WEBHOOK_SECRET`.
-3. Add the Supabase and Vapi keys to `.env.local`. Enable email/password auth in
-   Supabase if you want accounts.
+3. Add the Supabase and Vapi keys to `.env.local`. Guest interviews also need
+   `SUPABASE_SERVICE_ROLE_KEY` on the server. Enable email/password auth in Supabase
+   if you want accounts. Voice mode needs both `NEXT_PUBLIC_VAPI_PUBLIC_KEY` and
+   `NEXT_PUBLIC_VAPI_ASSISTANT_ID`.
 
 Without keys the app still renders and `/interview/text` still works. Prompt generation
 and evaluation fall back to deterministic implementations; voice start returns an explicit

@@ -127,6 +127,10 @@ function TextInterviewContent() {
           data.error ||
             'This text session is running locally; the evaluation will not be saved to an account.'
         );
+        if (accessToken) {
+          setIsStarted(false);
+          return;
+        }
       }
 
       setTranscript([
@@ -137,12 +141,16 @@ function TextInterviewContent() {
     } catch (err) {
       setSessionId(null);
       setGuestToken(null);
+      setError(err instanceof Error ? err.message : 'Could not create the interview session.');
+      if (accessToken) {
+        setIsStarted(false);
+        return;
+      }
       setTranscript([
         { id: 'assistant-1', role: 'assistant', content: questions[0], timestamp: Date.now() },
       ]);
       setActivePrompt(questions[0]);
       setIsStarted(true);
-      setError(err instanceof Error ? err.message : 'Running this text session locally.');
     } finally {
       setIsPreparing(false);
     }
